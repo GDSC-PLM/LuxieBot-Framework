@@ -15,9 +15,9 @@ import {
   StringSelectMenuBuilder,
   StringSelectMenuOptionBuilder,
   FileUploadBuilder,
-  ButtonInteraction,
-  ModalSubmitInteraction,
+  type ButtonInteraction,
 } from "discord.js";
+import { type Client as NotionClient } from "@notionhq/client";
 import { type ChatCommand } from "@/types/discord";
 import { type LuxieBotClient } from "@/structures/LuxieBotClient";
 
@@ -114,23 +114,23 @@ interface CreateResourceInput {
   };
 }
 
-async function getUserEmail(notion: any, email: string) {
-  let cursor: string | undefined = undefined;
+async function findNotionUserByEmail(notion: NotionClient, email: string) {
+  const targetEmail = email.trim().toLowerCase();
+  let cursor: string | undefined;
 
   do {
-    const response: any = await notion.users.list({
+    const response = await notion.users.list({
       start_cursor: cursor,
       page_size: 100,
     });
 
     const user = response.results.find(
-      (u: any) =>
-        u.type === "person" && u.person.email.toLowerCase() === email.trim().toLowerCase(),
+      (u) => u.type === "person" && u.person.email?.toLowerCase() === targetEmail,
     );
 
     if (user) return user;
 
-    cursor = response.has_more ? response.next_cursor : undefined;
+    cursor = response.has_more ? (response.next_cursor ?? undefined) : undefined;
   } while (cursor);
 
   return null;
@@ -152,7 +152,7 @@ async function fetchResources(notion: any) {
       const url = props["Resource Link"].url;
       const category = props["Category"].multi_select.map((c: any) => c.name).join(", ");
       const about = props["About"].rich_text.map((t: any) => t.plain_text).join("");
-      const submittedBy = props["Submitted By"].people.map((u: any) => u.name);
+      const submittedBy = props["Submitted By"].people.map((u: any) => u.name).join(", ");
 
       items.push({ title, url, category, about, submittedBy });
     }
@@ -162,8 +162,8 @@ async function fetchResources(notion: any) {
   }
 }
 
-async function addResources(notion: any, input: CreateResourceInput) {
-  const notionUser = await getUserEmail(notion, input.userNotionEmail);
+async function addResource(notion: NotionClient, input: CreateResourceInput) {
+  const notionUser = await findNotionUserByEmail(notion, input.userNotionEmail);
   if (!notionUser) {
     throw new Error(`No Notion account matching \`${input.userNotionEmail}\``);
   }
@@ -244,7 +244,7 @@ function formatResources(resources: ResourceItem[]): string {
     .join("\n\n");
 }
 
-function buildButtons(activeTab: "overview" | "resources" | "submit", disabled = false) {
+function buildButtons(activeTab: "overview" | "resources", disabled = false) {
   return new ActionRowBuilder<ButtonBuilder>().addComponents(
     new ButtonBuilder()
       .setCustomId("tab_resources")
@@ -259,16 +259,12 @@ function buildButtons(activeTab: "overview" | "resources" | "submit", disabled =
     new ButtonBuilder()
       .setCustomId("tab_submit")
       .setLabel("Submit")
-      .setStyle(activeTab === "submit" ? ButtonStyle.Primary : ButtonStyle.Secondary)
-      .setDisabled(disabled || activeTab === "submit"),
+      .setStyle(ButtonStyle.Secondary)
+      .setDisabled(disabled),
   );
 }
 
-function buildContainer(
-  activeTab: "overview" | "resources" | "submit",
-  content: string,
-  disabled = false,
-) {
+function buildContainer(activeTab: "overview" | "resources", content: string, disabled = false) {
   const container = new ContainerBuilder()
     .setAccentColor(0x2f3438)
     .addTextDisplayComponents(
@@ -278,6 +274,235 @@ function buildContainer(
     .addActionRowComponents(buildButtons(activeTab, disabled));
 
   return container;
+}
+
+function buildNotionErrorContainer(message: string) {
+  return new ContainerBuilder()
+    .setAccentColor(0xff0000)
+    .addTextDisplayComponents(new TextDisplayBuilder().setContent("## Notion Error"))
+    .addSeparatorComponents(new SeparatorBuilder().setDivider(true))
+    .addTextDisplayComponents(new TextDisplayBuilder().setContent(message));
+}
+
+function getErrorMessage(err: unknown): string {
+  return err instanceof Error ? err.message : String(err);
+}
+
+function isCollectorTimeout(err: unknown): boolean {
+  return (
+    typeof err === "object" &&
+    err !== null &&
+    "code" in err &&
+    err.code === "InteractionCollectorError"
+  );
+}
+
+function buildSubmitModal() {
+  return new ModalBuilder()
+    .setCustomId("modal_submit_resource")
+    .setTitle("Submit Resource to Notion")
+    .addLabelComponents(
+      new LabelBuilder()
+        .setLabel("Resource Title")
+        .setTextInputComponent(
+          new TextInputBuilder()
+            .setCustomId("res_title")
+            .setStyle(TextInputStyle.Short)
+            .setRequired(true),
+        ),
+      new LabelBuilder()
+        .setLabel("Resource URL")
+        .setTextInputComponent(
+          new TextInputBuilder()
+            .setCustomId("res_url")
+            .setStyle(TextInputStyle.Short)
+            .setRequired(true),
+        ),
+      new LabelBuilder().setLabel("Category").setStringSelectMenuComponent(
+        new StringSelectMenuBuilder()
+          .setCustomId("res_category")
+          .setPlaceholder("Select a category")
+          .setRequired(true)
+          .addOptions(
+            CATEGORY_OPTIONS.map((c) =>
+              new StringSelectMenuOptionBuilder()
+                .setLabel(c.label)
+                .setValue(c.value)
+                .setEmoji(c.emoji),
+            ),
+          ),
+      ),
+      new LabelBuilder()
+        .setLabel("Your Notion Email")
+        .setTextInputComponent(
+          new TextInputBuilder()
+            .setCustomId("res_email")
+            .setStyle(TextInputStyle.Short)
+            .setRequired(true),
+        ),
+      new LabelBuilder()
+        .setLabel("About")
+        .setTextInputComponent(
+          new TextInputBuilder()
+            .setCustomId("res_about")
+            .setStyle(TextInputStyle.Paragraph)
+            .setRequired(true),
+        ),
+    );
+}
+
+function buildCoverModal(customId: string) {
+  return new ModalBuilder()
+    .setCustomId(customId)
+    .setTitle("Upload Cover Photo")
+    .addLabelComponents(
+      new LabelBuilder()
+        .setLabel("Cover Photo")
+        .setDescription("Upload a PNG, JPG, WebP, or GIF image")
+        .setFileUploadComponent(
+          new FileUploadBuilder()
+            .setCustomId("res_cover")
+            .setMinValues(1)
+            .setMaxValues(1)
+            .setRequired(true),
+        ),
+    );
+}
+
+async function handleResourceSubmission(
+  triggerInteraction: ButtonInteraction,
+  notion: NotionClient,
+  userId: string,
+) {
+  await triggerInteraction.showModal(buildSubmitModal());
+
+  let modalSubmission;
+  try {
+    modalSubmission = await triggerInteraction.awaitModalSubmit({
+      filter: (sub) => sub.customId === "modal_submit_resource" && sub.user.id === userId,
+      time: 300_000,
+    });
+  } catch (err) {
+    if (!isCollectorTimeout(err)) {
+      console.error("Failed to collect modal submission:", err);
+    }
+    return;
+  }
+
+  const title = modalSubmission.fields.getTextInputValue("res_title");
+  const url = modalSubmission.fields.getTextInputValue("res_url");
+  const category = modalSubmission.fields.getStringSelectValues("res_category")[0] ?? "";
+  const email = modalSubmission.fields.getTextInputValue("res_email");
+  const about = modalSubmission.fields.getTextInputValue("res_about");
+
+  const uploadButtonRow = new ActionRowBuilder<ButtonBuilder>().addComponents(
+    new ButtonBuilder()
+      .setCustomId(`btn_upload_cover_${modalSubmission.id}`)
+      .setLabel("Upload Cover Photo")
+      .setStyle(ButtonStyle.Primary),
+  );
+
+  await modalSubmission.reply({
+    content: `Resource details for **${title}** saved! Click below to upload the required cover photo and complete your submission.`,
+    components: [uploadButtonRow],
+    flags: MessageFlags.Ephemeral,
+  });
+
+  const step2Message = await modalSubmission.fetchReply();
+  const deadline = Date.now() + 300_000;
+
+  while (Date.now() < deadline) {
+    let btnInteraction;
+    try {
+      btnInteraction = await step2Message.awaitMessageComponent({
+        componentType: ComponentType.Button,
+        filter: (btn) => btn.user.id === userId,
+        time: deadline - Date.now(),
+      });
+    } catch (err) {
+      if (!isCollectorTimeout(err)) {
+        console.error("Failed to collect cover button interaction:", err);
+      }
+      break;
+    }
+
+    const coverModalId = `modal_cover_${btnInteraction.id}`;
+    await btnInteraction.showModal(buildCoverModal(coverModalId));
+
+    let coverSubmission;
+    try {
+      coverSubmission = await btnInteraction.awaitModalSubmit({
+        filter: (sub) => sub.customId === coverModalId && sub.user.id === userId,
+        time: Math.max(1, deadline - Date.now()),
+      });
+    } catch (err) {
+      if (!isCollectorTimeout(err)) {
+        console.error("Failed to collect cover modal submission:", err);
+      }
+      continue;
+    }
+
+    await coverSubmission.deferReply({ flags: MessageFlags.Ephemeral });
+
+    const file = coverSubmission.fields.getUploadedFiles("res_cover", true)?.first();
+    if (!file) {
+      await coverSubmission.editReply({
+        content: "No file was uploaded. Please click **Upload Cover Photo** to try again.",
+      });
+      continue;
+    }
+
+    const isImage =
+      Boolean(file.contentType?.startsWith("image/")) || /\.(png|jpe?g|webp|gif)$/i.test(file.name);
+
+    if (!isImage) {
+      await coverSubmission.editReply({
+        content:
+          "Invalid file type. Please upload a valid image file (PNG, JPG, WebP, or GIF). Click **Upload Cover Photo** to try again.",
+      });
+      continue;
+    }
+
+    try {
+      await addResource(notion, {
+        title,
+        url,
+        category,
+        about,
+        userNotionEmail: email,
+        coverFile: {
+          name: file.name,
+          url: file.url,
+        },
+      });
+
+      await coverSubmission.editReply({
+        content: `Successfully submitted [${title}](${url}) with cover photo to Notion!`,
+      });
+
+      await modalSubmission
+        .editReply({
+          content: `Successfully submitted **${title}** to Notion with cover photo!`,
+          components: [],
+        })
+        .catch(() => {});
+
+      return;
+    } catch (err) {
+      console.error("Failed to submit resource:", err);
+      await coverSubmission.editReply({
+        flags: MessageFlags.IsComponentsV2,
+        components: [buildNotionErrorContainer(getErrorMessage(err))],
+      });
+    }
+  }
+
+  await modalSubmission
+    .editReply({
+      content: `Submission for **${title}** timed out.`,
+      components: [],
+    })
+    .catch(() => {});
 }
 
 const command: ChatCommand = {
@@ -338,215 +563,9 @@ const command: ChatCommand = {
         }
 
         if (i.customId === "tab_submit") {
-          const modal = new ModalBuilder()
-            .setCustomId("modal_submit_resource")
-            .setTitle("Submit Resource to Notion")
-            .addLabelComponents(
-              new LabelBuilder()
-                .setLabel("Resource Title")
-                .setTextInputComponent(
-                  new TextInputBuilder()
-                    .setCustomId("res_title")
-                    .setStyle(TextInputStyle.Short)
-                    .setRequired(true),
-                ),
-              new LabelBuilder()
-                .setLabel("Resource URL")
-                .setTextInputComponent(
-                  new TextInputBuilder()
-                    .setCustomId("res_url")
-                    .setStyle(TextInputStyle.Short)
-                    .setRequired(true),
-                ),
-              new LabelBuilder().setLabel("Category").setStringSelectMenuComponent(
-                new StringSelectMenuBuilder()
-                  .setCustomId("res_category")
-                  .setPlaceholder("Select a category")
-                  .setRequired(true)
-                  .addOptions(
-                    CATEGORY_OPTIONS.map((c) =>
-                      new StringSelectMenuOptionBuilder()
-                        .setLabel(c.label)
-                        .setValue(c.value)
-                        .setEmoji(c.emoji),
-                    ),
-                  ),
-              ),
-              new LabelBuilder()
-                .setLabel("Your Notion Email")
-                .setTextInputComponent(
-                  new TextInputBuilder()
-                    .setCustomId("res_email")
-                    .setStyle(TextInputStyle.Short)
-                    .setRequired(true),
-                ),
-              new LabelBuilder()
-                .setLabel("About")
-                .setTextInputComponent(
-                  new TextInputBuilder()
-                    .setCustomId("res_about")
-                    .setStyle(TextInputStyle.Paragraph)
-                    .setRequired(true),
-                ),
-            );
-
-          await i.showModal(modal);
-
-          try {
-            const modalSubmission = await i.awaitModalSubmit({
-              filter: (sub) =>
-                sub.customId === "modal_submit_resource" && sub.user.id === interaction.user.id,
-              time: 300000,
-            });
-
-            const title = modalSubmission.fields.getTextInputValue("res_title");
-            const url = modalSubmission.fields.getTextInputValue("res_url");
-            const category = modalSubmission.fields.getStringSelectValues("res_category")[0] ?? "";
-            const email = modalSubmission.fields.getTextInputValue("res_email");
-            const about = modalSubmission.fields.getTextInputValue("res_about");
-
-            const uploadButtonRow = new ActionRowBuilder<ButtonBuilder>().addComponents(
-              new ButtonBuilder()
-                .setCustomId(`btn_upload_cover_${modalSubmission.id}`)
-                .setLabel("Upload Cover Photo")
-                .setStyle(ButtonStyle.Primary),
-            );
-
-            await modalSubmission.reply({
-              content: `Resource details for **${title}** saved! Click below to upload the required cover photo and complete your submission.`,
-              components: [uploadButtonRow],
-              flags: MessageFlags.Ephemeral,
-            });
-
-            const step2Message = await modalSubmission.fetchReply();
-
-            const step2Collector = step2Message.createMessageComponentCollector({
-              componentType: ComponentType.Button,
-              time: 300000,
-            });
-
-            step2Collector.on("collect", async (btnInteraction: ButtonInteraction) => {
-              if (btnInteraction.user.id !== interaction.user.id) {
-                return btnInteraction.reply({
-                  content: "Only the submitter can upload the cover photo.",
-                  flags: MessageFlags.Ephemeral,
-                });
-              }
-
-              const coverModal = new ModalBuilder()
-                .setCustomId(`modal_cover_${btnInteraction.id}`)
-                .setTitle("Upload Cover Photo")
-                .addLabelComponents(
-                  new LabelBuilder()
-                    .setLabel("Cover Photo")
-                    .setDescription("Upload a PNG, JPG, WebP, or GIF image")
-                    .setFileUploadComponent(
-                      new FileUploadBuilder()
-                        .setCustomId("res_cover")
-                        .setMinValues(1)
-                        .setMaxValues(1)
-                        .setRequired(true),
-                    ),
-                );
-
-              await btnInteraction.showModal(coverModal);
-
-              try {
-                const coverSubmission = await btnInteraction.awaitModalSubmit({
-                  filter: (sub: ModalSubmitInteraction) =>
-                    sub.customId === `modal_cover_${btnInteraction.id}` &&
-                    sub.user.id === interaction.user.id,
-                  time: 300000,
-                });
-
-                await coverSubmission.deferReply({
-                  flags: MessageFlags.Ephemeral,
-                });
-
-                const uploadedFiles = coverSubmission.fields.getUploadedFiles("res_cover", true);
-                const file = uploadedFiles?.first();
-
-                if (!file) {
-                  return await coverSubmission.editReply({
-                    content:
-                      "No file was uploaded. Please click **Upload Cover Photo** to try again.",
-                  });
-                }
-
-                const isImage =
-                  (file.contentType && file.contentType.startsWith("image/")) ||
-                  /\.(png|jpe?g|webp|gif)$/i.test(file.name);
-
-                if (!isImage) {
-                  return await coverSubmission.editReply({
-                    content:
-                      "Invalid file type. Please upload a valid image file (PNG, JPG, WebP, or GIF). Click **Upload Cover Photo** to try again.",
-                  });
-                }
-
-                try {
-                  await addResources(botClient.notion, {
-                    title,
-                    url,
-                    category,
-                    about,
-                    userNotionEmail: email,
-                    coverFile: {
-                      name: file.name,
-                      url: file.url,
-                    },
-                  });
-
-                  await coverSubmission.editReply({
-                    content: `Successfully submitted [${title}](${url}) with cover photo to Notion!`,
-                  });
-
-                  try {
-                    await modalSubmission.editReply({
-                      content: `Successfully submitted **${title}** to Notion with cover photo!`,
-                      components: [],
-                    });
-                  } catch {}
-
-                  step2Collector.stop("completed");
-                } catch (err: any) {
-                  console.error("Failed to submit resource:", err);
-
-                  const errorContainer = new ContainerBuilder()
-                    .setAccentColor(0xff0000)
-                    .addTextDisplayComponents(
-                      new TextDisplayBuilder().setContent("## Notion Error"),
-                    )
-                    .addSeparatorComponents(new SeparatorBuilder().setDivider(true))
-                    .addTextDisplayComponents(new TextDisplayBuilder().setContent(err.message));
-
-                  await coverSubmission.editReply({
-                    flags: MessageFlags.IsComponentsV2,
-                    components: [errorContainer],
-                  });
-                }
-              } catch (err: any) {
-                if (err.code !== "InteractionCollectorError") {
-                  console.error("Failed to collect cover modal submission:", err);
-                }
-              }
-            });
-
-            step2Collector.on("end", async (_collected: any, reason: string) => {
-              if (reason !== "completed") {
-                try {
-                  await modalSubmission.editReply({
-                    content: `Submission for **${title}** timed out.`,
-                    components: [],
-                  });
-                } catch {}
-              }
-            });
-          } catch (err: any) {
-            if (err.code !== "InteractionCollectorError") {
-              console.error("Failed to collect modal submission:", err);
-            }
-          }
+          handleResourceSubmission(i, botClient.notion!, interaction.user.id).catch((err) => {
+            console.error("Resource submission failed:", err);
+          });
         }
       });
 
