@@ -8,7 +8,16 @@ import {
   ButtonStyle,
   ComponentType,
   MessageFlags,
+  ModalBuilder,
+  LabelBuilder,
+  TextInputBuilder,
+  TextInputStyle,
+  StringSelectMenuBuilder,
+  StringSelectMenuOptionBuilder,
+  FileUploadBuilder,
+  type ButtonInteraction,
 } from "discord.js";
+import { type Client as NotionClient } from "@notionhq/client";
 import { type ChatCommand } from "@/types/discord";
 import { type LuxieBotClient } from "@/structures/LuxieBotClient";
 
@@ -18,46 +27,113 @@ const DATABASE_ID = "3b6c5d8d-20d0-8044-9ced-dd3848ba51e4";
 
 const OVERVIEW = `This is our official, living knowledge base built **by the community, for the community**.
 
-📝 **Reviewers**
-  \`Structured study materials to learn or refresh a specific tool or skill.\`
-
-📃 **Documentation & Language**
-  \`Syntax guides, common patterns, and best practices.\`
-
-🛠️ **Platforms & Tools**
-  \`Practical guides for the platforms our tracks actually use.\`
+💼 **Career & Opportunity**
+  \`Internship prep, portfolio tips, and tech resume guidance.\`
 
 🚀 **Cheat Sheets**
   \`Quick-reference, single-page condensations meant to be glanced at.\`
 
-📒 **Notes on Past Subjects/Sessions**
+🗃️ **Curated External Resource Lists**
+  \`Collections of genuinely useful outside links and playlists.\`
+
+📃 **Documentation & Language Knowledge**
+  \`Syntax guides, common patterns, and best practices.\`
+
+📒 **Past Subjects/Session Notes**
   \`Recaps from Study Jams, workshops, or academic classes.\`
+
+🛠️ **Platforms & Tools**
+  \`Practical guides for the platforms our tracks actually use.\`
+
+🗂️ **Project Documentation & PAR Archives**
+  \`Documentation and reports from completed projects.\`
+
+▶️ **Recorded Walkthroughs/Screen Recordings** 
+  \`Short screen recordings for processes that are easier to show than explain in text.\`
+
+📝 **Reviewers**
+  \`Structured study materials to learn or refresh a specific tool or skill.\`
 
 🧭 **Tutorials & Guides**
   \`Step-by-step walkthroughs for building something from start to finish.\`
 
-🗃️ **Curated External Resource Lists**
-  \`Collections of genuinely useful outside links and playlists.\`
+📋 **Templates**
+  \`Reusable starting points for common deliverables.\``;
 
-📋 **Templates:**
-  \`Reusable starting points for common deliverables.\`
-
-🗂️ **Project Docs & PAR Archives**
-  \`Documentation and reports from completed projects.\`
-
-💼 **Career & Opportunity**
-  \`Internship prep, portfolio tips, and tech resume guidance.\`
-
-▶️ **Recorded Walkthroughs** 
-  \`Short screen recordings for processes that are easier to show than explain in text.\``;
+const CATEGORY_OPTIONS = [
+  { label: "Reviewers", value: "Reviewers", emoji: "📝" },
+  {
+    label: "Documentation & Language Knowledge",
+    value: "Documentation & Language Knowledge",
+    emoji: "📃",
+  },
+  { label: "Platforms & Tools", value: "Platforms & Tools", emoji: "🛠️" },
+  { label: "Cheat Sheets", value: "Cheat Sheets", emoji: "🚀" },
+  {
+    label: "Past Subjects/Session Notes",
+    value: "Past Subjects/Session Notes",
+    emoji: "📒",
+  },
+  { label: "Tutorials & Guides", value: "Tutorials & Guides", emoji: "🧭" },
+  {
+    label: "Curated External Resource Lists",
+    value: "Curated External Resource Lists",
+    emoji: "🗃️",
+  },
+  { label: "Templates", value: "Templates", emoji: "📋" },
+  {
+    label: "Project Documentation & PAR Archives",
+    value: "Project Documentation & PAR Archives",
+    emoji: "🗂️",
+  },
+  { label: "Career & Opportunity", value: "Career & Opportunity", emoji: "💼" },
+  {
+    label: "Recorded Walkthroughs/Screen Recordings",
+    value: "Recorded Walkthroughs/Screen Recordings",
+    emoji: "▶️",
+  },
+] as const;
 
 interface ResourceItem {
   title: string;
   url: string;
   category: string;
-  status: string;
   about: string;
   submittedBy: string;
+}
+
+interface CreateResourceInput {
+  title: string;
+  url: string;
+  category: string;
+  about: string;
+  userNotionEmail: string;
+  coverFile: {
+    name: string;
+    url: string;
+  };
+}
+
+async function findNotionUserByEmail(notion: NotionClient, email: string) {
+  const targetEmail = email.trim().toLowerCase();
+  let cursor: string | undefined;
+
+  do {
+    const response = await notion.users.list({
+      start_cursor: cursor,
+      page_size: 100,
+    });
+
+    const user = response.results.find(
+      (u) => u.type === "person" && u.person.email?.toLowerCase() === targetEmail,
+    );
+
+    if (user) return user;
+
+    cursor = response.has_more ? (response.next_cursor ?? undefined) : undefined;
+  } while (cursor);
+
+  return null;
 }
 
 async function fetchResources(notion: any) {
@@ -75,16 +151,82 @@ async function fetchResources(notion: any) {
 
       const url = props["Resource Link"].url;
       const category = props["Category"].multi_select.map((c: any) => c.name).join(", ");
-      const status = props["Status"].status.name;
       const about = props["About"].rich_text.map((t: any) => t.plain_text).join("");
-      const submittedBy = props["Submitted By"].people.map((u: any) => u.name);
+      const submittedBy = props["Submitted By"].people.map((u: any) => u.name).join(", ");
 
-      items.push({ title, url, category, status, about, submittedBy });
+      items.push({ title, url, category, about, submittedBy });
     }
     return items;
   } catch {
     return [];
   }
+}
+
+async function addResource(notion: NotionClient, input: CreateResourceInput) {
+  const notionUser = await findNotionUserByEmail(notion, input.userNotionEmail);
+  if (!notionUser) {
+    throw new Error(`No Notion account matching \`${input.userNotionEmail}\``);
+  }
+
+  return await notion.pages.create({
+    parent: {
+      database_id: DATABASE_ID,
+    },
+    cover: {
+      type: "external",
+      external: {
+        url: input.coverFile.url,
+      },
+    },
+    properties: {
+      "Resource Name": {
+        title: [
+          {
+            text: {
+              content: input.title,
+            },
+          },
+        ],
+      },
+      Category: {
+        multi_select: [
+          {
+            name: input.category,
+          },
+        ],
+      },
+      "Submitted By": {
+        people: [
+          {
+            id: notionUser.id,
+          },
+        ],
+      },
+      "Resource Link": {
+        url: input.url,
+      },
+      About: {
+        rich_text: [
+          {
+            text: {
+              content: input.about,
+            },
+          },
+        ],
+      },
+      "Cover Photo": {
+        files: [
+          {
+            name: input.coverFile.name,
+            type: "external",
+            external: {
+              url: input.coverFile.url,
+            },
+          },
+        ],
+      },
+    },
+  });
 }
 
 function formatResources(resources: ResourceItem[]): string {
@@ -95,7 +237,7 @@ function formatResources(resources: ResourceItem[]): string {
   return resources
     .map((r: ResourceItem, i: number): string => {
       const link = `[${r.title}](${r.url})`;
-      const metadata = `**Category:** \`${r.category}\`\n**Status:** \`${r.status}\`\n**By:** \`${r.submittedBy}\``;
+      const metadata = `**Category:** \`${r.category}\`\n**By:** \`${r.submittedBy}\``;
       const description = `\n> ${r.about}`;
       return `### ${i + 1}. ${link}\n${metadata}${description}`;
     })
@@ -114,6 +256,11 @@ function buildButtons(activeTab: "overview" | "resources", disabled = false) {
       .setLabel("Overview")
       .setStyle(activeTab === "overview" ? ButtonStyle.Primary : ButtonStyle.Secondary)
       .setDisabled(disabled || activeTab === "overview"),
+    new ButtonBuilder()
+      .setCustomId("tab_submit")
+      .setLabel("Submit")
+      .setStyle(ButtonStyle.Secondary)
+      .setDisabled(disabled),
   );
 }
 
@@ -121,12 +268,241 @@ function buildContainer(activeTab: "overview" | "resources", content: string, di
   const container = new ContainerBuilder()
     .setAccentColor(0x2f3438)
     .addTextDisplayComponents(
-      new TextDisplayBuilder().setContent(`📋 [**GDGoC PLM Resources Hub**](${RESOURCES_HUB_URL})`),
+      new TextDisplayBuilder().setContent(`[**GDGoC PLM Resources Hub**](${RESOURCES_HUB_URL})`),
     )
     .addTextDisplayComponents(new TextDisplayBuilder().setContent(content))
     .addActionRowComponents(buildButtons(activeTab, disabled));
 
   return container;
+}
+
+function buildNotionErrorContainer(message: string) {
+  return new ContainerBuilder()
+    .setAccentColor(0xff0000)
+    .addTextDisplayComponents(new TextDisplayBuilder().setContent("## Notion Error"))
+    .addSeparatorComponents(new SeparatorBuilder().setDivider(true))
+    .addTextDisplayComponents(new TextDisplayBuilder().setContent(message));
+}
+
+function getErrorMessage(err: unknown): string {
+  return err instanceof Error ? err.message : String(err);
+}
+
+function isCollectorTimeout(err: unknown): boolean {
+  return (
+    typeof err === "object" &&
+    err !== null &&
+    "code" in err &&
+    err.code === "InteractionCollectorError"
+  );
+}
+
+function buildSubmitModal() {
+  return new ModalBuilder()
+    .setCustomId("modal_submit_resource")
+    .setTitle("Submit Resource to Notion")
+    .addLabelComponents(
+      new LabelBuilder()
+        .setLabel("Resource Title")
+        .setTextInputComponent(
+          new TextInputBuilder()
+            .setCustomId("res_title")
+            .setStyle(TextInputStyle.Short)
+            .setRequired(true),
+        ),
+      new LabelBuilder()
+        .setLabel("Resource URL")
+        .setTextInputComponent(
+          new TextInputBuilder()
+            .setCustomId("res_url")
+            .setStyle(TextInputStyle.Short)
+            .setRequired(true),
+        ),
+      new LabelBuilder().setLabel("Category").setStringSelectMenuComponent(
+        new StringSelectMenuBuilder()
+          .setCustomId("res_category")
+          .setPlaceholder("Select a category")
+          .setRequired(true)
+          .addOptions(
+            CATEGORY_OPTIONS.map((c) =>
+              new StringSelectMenuOptionBuilder()
+                .setLabel(c.label)
+                .setValue(c.value)
+                .setEmoji(c.emoji),
+            ),
+          ),
+      ),
+      new LabelBuilder()
+        .setLabel("Your Notion Email")
+        .setTextInputComponent(
+          new TextInputBuilder()
+            .setCustomId("res_email")
+            .setStyle(TextInputStyle.Short)
+            .setRequired(true),
+        ),
+      new LabelBuilder()
+        .setLabel("About")
+        .setTextInputComponent(
+          new TextInputBuilder()
+            .setCustomId("res_about")
+            .setStyle(TextInputStyle.Paragraph)
+            .setRequired(true),
+        ),
+    );
+}
+
+function buildCoverModal(customId: string) {
+  return new ModalBuilder()
+    .setCustomId(customId)
+    .setTitle("Upload Cover Photo")
+    .addLabelComponents(
+      new LabelBuilder()
+        .setLabel("Cover Photo")
+        .setDescription("Upload a PNG, JPG, WebP, or GIF image")
+        .setFileUploadComponent(
+          new FileUploadBuilder()
+            .setCustomId("res_cover")
+            .setMinValues(1)
+            .setMaxValues(1)
+            .setRequired(true),
+        ),
+    );
+}
+
+async function handleResourceSubmission(
+  triggerInteraction: ButtonInteraction,
+  notion: NotionClient,
+  userId: string,
+) {
+  await triggerInteraction.showModal(buildSubmitModal());
+
+  let modalSubmission;
+  try {
+    modalSubmission = await triggerInteraction.awaitModalSubmit({
+      filter: (sub) => sub.customId === "modal_submit_resource" && sub.user.id === userId,
+      time: 300_000,
+    });
+  } catch (err) {
+    if (!isCollectorTimeout(err)) {
+      console.error("Failed to collect modal submission:", err);
+    }
+    return;
+  }
+
+  const title = modalSubmission.fields.getTextInputValue("res_title");
+  const url = modalSubmission.fields.getTextInputValue("res_url");
+  const category = modalSubmission.fields.getStringSelectValues("res_category")[0] ?? "";
+  const email = modalSubmission.fields.getTextInputValue("res_email");
+  const about = modalSubmission.fields.getTextInputValue("res_about");
+
+  const uploadButtonRow = new ActionRowBuilder<ButtonBuilder>().addComponents(
+    new ButtonBuilder()
+      .setCustomId(`btn_upload_cover_${modalSubmission.id}`)
+      .setLabel("Upload Cover Photo")
+      .setStyle(ButtonStyle.Primary),
+  );
+
+  await modalSubmission.reply({
+    content: `Resource details for **${title}** saved! Click below to upload the required cover photo and complete your submission.`,
+    components: [uploadButtonRow],
+    flags: MessageFlags.Ephemeral,
+  });
+
+  const step2Message = await modalSubmission.fetchReply();
+  const deadline = Date.now() + 300_000;
+
+  while (Date.now() < deadline) {
+    let btnInteraction;
+    try {
+      btnInteraction = await step2Message.awaitMessageComponent({
+        componentType: ComponentType.Button,
+        filter: (btn) => btn.user.id === userId,
+        time: deadline - Date.now(),
+      });
+    } catch (err) {
+      if (!isCollectorTimeout(err)) {
+        console.error("Failed to collect cover button interaction:", err);
+      }
+      break;
+    }
+
+    const coverModalId = `modal_cover_${btnInteraction.id}`;
+    await btnInteraction.showModal(buildCoverModal(coverModalId));
+
+    let coverSubmission;
+    try {
+      coverSubmission = await btnInteraction.awaitModalSubmit({
+        filter: (sub) => sub.customId === coverModalId && sub.user.id === userId,
+        time: Math.max(1, deadline - Date.now()),
+      });
+    } catch (err) {
+      if (!isCollectorTimeout(err)) {
+        console.error("Failed to collect cover modal submission:", err);
+      }
+      continue;
+    }
+
+    await coverSubmission.deferReply({ flags: MessageFlags.Ephemeral });
+
+    const file = coverSubmission.fields.getUploadedFiles("res_cover", true)?.first();
+    if (!file) {
+      await coverSubmission.editReply({
+        content: "No file was uploaded. Please click **Upload Cover Photo** to try again.",
+      });
+      continue;
+    }
+
+    const isImage =
+      Boolean(file.contentType?.startsWith("image/")) || /\.(png|jpe?g|webp|gif)$/i.test(file.name);
+
+    if (!isImage) {
+      await coverSubmission.editReply({
+        content:
+          "Invalid file type. Please upload a valid image file (PNG, JPG, WebP, or GIF). Click **Upload Cover Photo** to try again.",
+      });
+      continue;
+    }
+
+    try {
+      await addResource(notion, {
+        title,
+        url,
+        category,
+        about,
+        userNotionEmail: email,
+        coverFile: {
+          name: file.name,
+          url: file.url,
+        },
+      });
+
+      await coverSubmission.editReply({
+        content: `Successfully submitted [${title}](${url}) with cover photo to Notion!`,
+      });
+
+      await modalSubmission
+        .editReply({
+          content: `Successfully submitted **${title}** to Notion with cover photo!`,
+          components: [],
+        })
+        .catch(() => {});
+
+      return;
+    } catch (err) {
+      console.error("Failed to submit resource:", err);
+      await coverSubmission.editReply({
+        flags: MessageFlags.IsComponentsV2,
+        components: [buildNotionErrorContainer(getErrorMessage(err))],
+      });
+    }
+  }
+
+  await modalSubmission
+    .editReply({
+      content: `Submission for **${title}** timed out.`,
+      components: [],
+    })
+    .catch(() => {});
 }
 
 const command: ChatCommand = {
@@ -179,12 +555,18 @@ const command: ChatCommand = {
           });
         }
 
-        currentTab = i.customId === "tab_resources" ? "resources" : "overview";
-        const content = currentTab === "resources" ? resourcesText : OVERVIEW;
+        if (i.customId === "tab_resources" || i.customId === "tab_overview") {
+          currentTab = i.customId === "tab_resources" ? "resources" : "overview";
+          const content = currentTab === "resources" ? resourcesText : OVERVIEW;
+          const updated = buildContainer(currentTab, content);
+          return await i.update({ components: [updated] });
+        }
 
-        const updated = buildContainer(currentTab, content);
-
-        await i.update({ components: [updated] });
+        if (i.customId === "tab_submit") {
+          handleResourceSubmission(i, botClient.notion!, interaction.user.id).catch((err) => {
+            console.error("Resource submission failed:", err);
+          });
+        }
       });
 
       collector.on("end", async () => {
