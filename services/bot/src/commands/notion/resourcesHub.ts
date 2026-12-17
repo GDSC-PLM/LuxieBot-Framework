@@ -23,7 +23,7 @@ import { type LuxieBotClient } from "@/structures/LuxieBotClient";
 
 const RESOURCES_HUB_URL =
   "https://app.notion.com/p/GDGoC-PLM-Resources-Hub-3b6c5d8d20d080a78772d896639d6918";
-const DATABASE_ID = "3b6c5d8d-20d0-8044-9ced-dd3848ba51e4";
+const RESOURCES_HUB_ID = "3b6c5d8d-20d0-8044-9ced-dd3848ba51e4";
 
 const OVERVIEW = `This is our official, living knowledge base built **by the community, for the community**.
 
@@ -138,7 +138,9 @@ async function findNotionUserByEmail(notion: NotionClient, email: string) {
 
 async function fetchResources(notion: any) {
   try {
-    const db = await notion.databases.retrieve({ database_id: DATABASE_ID });
+    const db = await notion.databases.retrieve({
+      database_id: RESOURCES_HUB_ID,
+    });
     const sourceID = db.data_sources[0].id;
 
     const result = await notion.dataSources.query({ data_source_id: sourceID });
@@ -170,7 +172,7 @@ async function addResource(notion: NotionClient, input: CreateResourceInput) {
 
   return await notion.pages.create({
     parent: {
-      database_id: DATABASE_ID,
+      database_id: RESOURCES_HUB_ID,
     },
     cover: {
       type: "external",
@@ -276,10 +278,10 @@ function buildContainer(activeTab: "overview" | "resources", content: string, di
   return container;
 }
 
-function buildNotionErrorContainer(message: string) {
+function buildErrorContainer(title: string, message: string): ContainerBuilder {
   return new ContainerBuilder()
     .setAccentColor(0xff0000)
-    .addTextDisplayComponents(new TextDisplayBuilder().setContent("## Notion Error"))
+    .addTextDisplayComponents(new TextDisplayBuilder().setContent(title))
     .addSeparatorComponents(new SeparatorBuilder().setDivider(true))
     .addTextDisplayComponents(new TextDisplayBuilder().setContent(message));
 }
@@ -492,7 +494,7 @@ async function handleResourceSubmission(
       console.error("Failed to submit resource:", err);
       await coverSubmission.editReply({
         flags: MessageFlags.IsComponentsV2,
-        components: [buildNotionErrorContainer(getErrorMessage(err))],
+        components: [buildErrorContainer("## Notion Error", `\`\`\`${getErrorMessage(err)}\`\`\``)],
       });
     }
   }
@@ -517,17 +519,11 @@ const command: ChatCommand = {
     const botClient = interaction.client as LuxieBotClient;
 
     if (!botClient.notion) {
-      const embed = new ContainerBuilder()
-        .setAccentColor(0xff0000)
-        .addTextDisplayComponents(new TextDisplayBuilder().setContent("## Notion Offline"))
-        .addSeparatorComponents(new SeparatorBuilder().setDivider(true))
-        .addTextDisplayComponents(
-          new TextDisplayBuilder().setContent("`NOTION_TOKEN` is not set in `.env`."),
-        );
-
       return await interaction.editReply({
         flags: MessageFlags.IsComponentsV2,
-        components: [embed],
+        components: [
+          buildErrorContainer("## Notion Offline", "`NOTION_TOKEN` is not set in `.env`."),
+        ],
       });
     }
 
@@ -576,18 +572,12 @@ const command: ChatCommand = {
           await interaction.editReply({ components: [disabledContainer] });
         } catch {}
       });
-    } catch (error: any) {
-      const errContainer = new ContainerBuilder()
-        .setAccentColor(0xff0000)
-        .addTextDisplayComponents(new TextDisplayBuilder().setContent("## Notion Error"))
-        .addSeparatorComponents(new SeparatorBuilder().setDivider(true))
-        .addTextDisplayComponents(
-          new TextDisplayBuilder().setContent(`\`\`\`${error.message || error}\`\`\``),
-        );
-
+    } catch (error) {
       await interaction.editReply({
         flags: MessageFlags.IsComponentsV2,
-        components: [errContainer],
+        components: [
+          buildErrorContainer("## Notion Error", `\`\`\`${getErrorMessage(error)}\`\`\``),
+        ],
       });
     }
   },
