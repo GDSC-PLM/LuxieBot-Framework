@@ -1,0 +1,1092 @@
+import {
+  ActionRowBuilder,
+  ButtonBuilder,
+  ButtonStyle,
+  ChannelType,
+  ContainerBuilder,
+  MessageFlags,
+  PermissionFlagsBits,
+  SeparatorBuilder,
+  SlashCommandBuilder,
+  StringSelectMenuBuilder,
+  StringSelectMenuOptionBuilder,
+  TextDisplayBuilder,
+  type ChatInputCommandInteraction,
+  type SendableChannels,
+} from "discord.js";
+import { isFullPage, type Client as NotionClient } from "@notionhq/client";
+import type { PageObjectResponse } from "@notionhq/client/build/src/api-endpoints";
+import type { ChatCommand } from "@/types/discord";
+import type { LuxieBotClient } from "@/structures/LuxieBotClient";
+
+const HARIBOT_QUESTS_URL = "https://app.notion.com/p/27bc5d8d20d0806da65fd901b24804d7";
+const HARIBOT_QUESTS_DATA_SOURCE_ID = "27bc5d8d-20d0-808a-8c85-000b7c543c81";
+const HARIBOT_PROFILES_URL = "https://app.notion.com/p/27bc5d8d20d080239921fb9805c3fe88";
+const HARIBOT_PROFILES_DATA_SOURCE_ID = "27bc5d8d-20d0-8005-bf88-000b02430521";
+
+const ACCENT_COLOR = 0x2f3438;
+const REMINDER_COLOR = 0xfbbc04;
+const ERROR_COLOR = 0xff0000;
+const MANILA_OFFSET_MS = 8 * 60 * 60 * 1000;
+const PAGE_SIZE = 5;
+const LEADERBOARD_PAGE_SIZE = 10;
+const COLLECTOR_TIMEOUT_MS = 120_000;
+const CACHE_TTL_MS = 30_000;
+
+type QuestProperties = PageObjectResponse["properties"];
+type QuestProperty = QuestProperties[string];
+
+export interface HaribotQuest {
+  id: string;
+  title: string;
+  description: string;
+  difficulty: string;
+  xp: number | null;
+  gold: number | null;
+  rewardText: string | null;
+  guild: string;
+  expiresAt: string | null;
+  url: string;
+}
+
+export interface HaribotProfile {
+  id: string;
+  name: string;
+  rank: number | null;
+  xp: number;
+  gold: number;
+  mana: number;
+  guilds: string[];
+  url: string;
+}
+
+type LeaderboardSort = "xp" | "gold" | "mana";
+
+let cachedQuests: {
+  data: HaribotQuest[];
+  expiresAt: number;
+} | null = null;
+
+let cachedLeaderboard: {
+  data: HaribotProfile[];
+  expiresAt: number;
+} | null = null;
+
+function manilaDate(value: Date | string = new Date()): string {
+  const date = new Date(value);
+  return new Date(date.getTime() + MANILA_OFFSET_MS).toISOString().slice(0, 10);
+}
+
+function addDays(dateString: string, days: number): string {
+  const date = new Date(`${dateString}T00:00:00Z`);
+  date.setUTCDate(date.getUTCDate() + days);
+  return date.toISOString().slice(0, 10);
+}
+
+function daysBetween(fromDate: string, toDate: string): number {
+  const from = new Date(`${fromDate}T00:00:00Z`).getTime();
+  const to = new Date(`${toDate}T00:00:00Z`).getTime();
+  return Math.round((to - from) / 86_400_000);
+}
+
+function findProperty(
+  properties: QuestProperties,
+  candidates: string[],
+): QuestProperty | undefined {
+  const entries = Object.entries(properties);
+  for (const candidate of candidates) {
+    const target = candidate.toLowerCase();
+    const match = entries.find(([key]) => key.toLowerCase() === target);
+    if (match) return match[1];
+  }
+  return undefined;
+}
+
+function extractText(prop: QuestProperty | undefined): string {
+  if (!prop) return "";
+  switch (prop.type) {
+    case "title":
+      return prop.title
+        .map((t) => t.plain_text)
+        .join("")
+        .trim();
+    case "rich_text":
+      return prop.rich_text
+        .map((t) => t.plain_text)
+        .join("")
+        .trim();
+    case "select":
+      return prop.select?.name?.trim() ?? "";
+    case "status":
+      return prop.status?.name?.trim() ?? "";
+    case "multi_select":
+      return prop.multi_select
+        .map((s) => s.name.trim())
+        .filter(Boolean)
+        .join(", ");
+    case "formula":
+      if (prop.formula.type === "string") return prop.formula.string?.trim() ?? "";
+      if (prop.formula.type === "number" && prop.formula.number !== null) {
+        return String(prop.formula.number);
+      }
+      return "";
+    default:
+      return "";
+  }
+}
+
+function extractNumber(prop: QuestProperty | undefined): number | null {
+  if (!prop) return null;
+  if (prop.type === "number") return prop.number;
+  if (prop.type === "formula" && prop.formula.type === "number") return prop.formula.number;
+  return null;
+}
+
+function extractPersonName(prop: QuestProperty | undefined): string {
+  if (!prop) return "";
+  if (prop.type === "people") {
+    return (
+      prop.people.map((person) => ("name" in person ? person.name?.trim() : "")).find(Boolean) ?? ""
+    );
+  }
+  if (prop.type === "created_by" && "name" in prop.created_by) {
+    return prop.created_by.name?.trim() ?? "";
+  }
+  return "";
+}
+
+function extractMultiSelect(prop: QuestProperty | undefined): string[] {
+  if (!prop) return [];
+  if (prop.type === "multi_select") {
+    return prop.multi_select.map((s) => s.name.trim()).filter(Boolean);
+  }
+  if (prop.type === "select" && prop.select?.name) {
+    return [prop.select.name.trim()];
+  }
+  return [];
+}
+
+function extractTitle(properties: QuestProperties): string {
+  for (const prop of Object.values(properties)) {
+    if (prop.type === "title") {
+      const text = extractText(prop);
+      if (text) return text;
+    }
+  }
+  return "Untitled Quest";
+}
+
+function isQuestApproved(properties: QuestProperties): boolean {
+  const approvalCheckbox = findProperty(properties, [
+    "Share on Discord",
+    "Discord Approved",
+    "Approved",
+    "Published",
+    "Active",
+  ]);
+  if (approvalCheckbox?.type === "checkbox") {
+    return approvalCheckbox.checkbox;
+  }
+
+  const statusProp = findProperty(properties, ["Status", "State"]);
+  if (statusProp?.type === "status" || statusProp?.type === "select") {
+    const status = extractText(statusProp).toLowerCase();
+    if (!status) return true;
+    const blocked = [
+      "draft",
+      "archived",
+      "canceled",
+      "cancelled",
+      "closed",
+      "expired",
+      "completed",
+      "done",
+    ];
+    if (blocked.includes(status)) return false;
+  }
+
+  return true;
+}
+
+function parseQuestPage(page: PageObjectResponse): HaribotQuest {
+  const props = page.properties;
+
+  const title = extractTitle(props).slice(0, 100);
+  const description =
+    extractText(findProperty(props, ["Description", "Details", "Summary", "Instructions"])) ||
+    "No description provided. Open the quest in Notion for full details.";
+  const difficulty =
+    extractText(findProperty(props, ["Difficulty", "Level", "Tier"])) || "Unspecified";
+  const guild =
+    extractText(findProperty(props, ["Guild", "Guild Type", "Department", "Track"])) || "General";
+
+  const xp = extractNumber(findProperty(props, ["XP", "XP Reward", "Experience"]));
+  const gold = extractNumber(findProperty(props, ["Gold", "Gold Reward", "Coins"]));
+  const rewardText = extractText(findProperty(props, ["Reward", "Rewards", "Prize"])) || null;
+
+  const dateProp = findProperty(props, [
+    "Expiration Date",
+    "Expires",
+    "Expiry",
+    "Deadline",
+    "Due Date",
+    "Dates",
+    "Date",
+  ]);
+  const rawDate =
+    dateProp?.type === "date" ? (dateProp.date?.end ?? dateProp.date?.start ?? null) : null;
+  const expiresAt = rawDate ? (rawDate.length === 10 ? rawDate : manilaDate(rawDate)) : null;
+
+  return {
+    id: page.id,
+    title,
+    description,
+    difficulty,
+    xp,
+    gold,
+    rewardText,
+    guild,
+    expiresAt,
+    url: page.url,
+  };
+}
+
+function formatReward(quest: HaribotQuest): string {
+  const parts: string[] = [];
+  if (quest.xp !== null) parts.push(`${quest.xp.toLocaleString()} XP`);
+  if (quest.gold !== null) parts.push(`${quest.gold.toLocaleString()} Gold`);
+  if (parts.length > 0) return parts.join(" + ");
+  return quest.rewardText || "See Notion";
+}
+
+function formatExpiration(expiresAt: string | null, today: string): string {
+  if (!expiresAt) return "No expiration";
+  const diff = daysBetween(today, expiresAt);
+  if (diff === 0) return `\`${expiresAt}\` (⏰ Expires today!)`;
+  if (diff === 1) return `\`${expiresAt}\` (⏰ Expires tomorrow)`;
+  if (diff <= 3) return `\`${expiresAt}\` (⏳ ${diff} days left)`;
+  return `\`${expiresAt}\``;
+}
+
+function truncate(text: string, maxLength: number): string {
+  if (text.length <= maxLength) return text;
+  return `${text.slice(0, maxLength - 3).trimEnd()}...`;
+}
+
+export async function fetchActiveQuests(
+  notion: NotionClient,
+  bypassCache = false,
+): Promise<HaribotQuest[]> {
+  const now = Date.now();
+  if (!bypassCache && cachedQuests && cachedQuests.expiresAt > now) {
+    return cachedQuests.data;
+  }
+
+  const today = manilaDate();
+  const quests: HaribotQuest[] = [];
+  let cursor: string | undefined;
+
+  do {
+    const data = await notion.dataSources.query({
+      data_source_id: HARIBOT_QUESTS_DATA_SOURCE_ID,
+      page_size: 100,
+      start_cursor: cursor,
+    });
+
+    for (const page of data.results) {
+      if (!isFullPage(page)) continue;
+      if (!isQuestApproved(page.properties)) continue;
+
+      const quest = parseQuestPage(page);
+      if (quest.expiresAt && quest.expiresAt < today) continue;
+
+      quests.push(quest);
+    }
+
+    cursor = data.has_more ? (data.next_cursor ?? undefined) : undefined;
+  } while (cursor);
+
+  quests.sort((a, b) => {
+    if (a.expiresAt && b.expiresAt) return a.expiresAt.localeCompare(b.expiresAt);
+    if (a.expiresAt) return -1;
+    if (b.expiresAt) return 1;
+    return a.title.localeCompare(b.title);
+  });
+
+  cachedQuests = {
+    data: quests,
+    expiresAt: now + CACHE_TTL_MS,
+  };
+  return quests;
+}
+
+function parseProfilePage(page: PageObjectResponse): HaribotProfile {
+  const props = page.properties;
+
+  const name =
+    extractText(findProperty(props, ["Name"])) ||
+    extractPersonName(findProperty(props, ["Person"])) ||
+    extractPersonName(findProperty(props, ["Respondent"])) ||
+    "Unnamed Adventurer";
+
+  return {
+    id: page.id,
+    name: truncate(name, 80),
+    rank: extractNumber(findProperty(props, ["Rank"])),
+    xp: extractNumber(findProperty(props, ["Overall XP", "XP"])) ?? 0,
+    gold: extractNumber(findProperty(props, ["Current Gold", "Gold"])) ?? 0,
+    mana: extractNumber(findProperty(props, ["Mana"])) ?? 0,
+    guilds: extractMultiSelect(findProperty(props, ["Guild", "Guilds"])),
+    url: page.url,
+  };
+}
+
+export async function fetchLeaderboard(
+  notion: NotionClient,
+  bypassCache = false,
+): Promise<HaribotProfile[]> {
+  const now = Date.now();
+  if (!bypassCache && cachedLeaderboard && cachedLeaderboard.expiresAt > now) {
+    return cachedLeaderboard.data;
+  }
+
+  const profiles: HaribotProfile[] = [];
+  let cursor: string | undefined;
+
+  do {
+    const data = await notion.dataSources.query({
+      data_source_id: HARIBOT_PROFILES_DATA_SOURCE_ID,
+      page_size: 100,
+      start_cursor: cursor,
+    });
+
+    for (const page of data.results) {
+      if (!isFullPage(page)) continue;
+      profiles.push(parseProfilePage(page));
+    }
+
+    cursor = data.has_more ? (data.next_cursor ?? undefined) : undefined;
+  } while (cursor);
+
+  profiles.sort((a, b) => b.xp - a.xp || b.gold - a.gold || a.name.localeCompare(b.name));
+
+  cachedLeaderboard = {
+    data: profiles,
+    expiresAt: now + CACHE_TTL_MS,
+  };
+  return profiles;
+}
+
+function buildErrorContainer(title: string, message: string): ContainerBuilder {
+  return new ContainerBuilder()
+    .setAccentColor(ERROR_COLOR)
+    .addTextDisplayComponents(new TextDisplayBuilder().setContent(title))
+    .addSeparatorComponents(new SeparatorBuilder().setDivider(true))
+    .addTextDisplayComponents(new TextDisplayBuilder().setContent(message));
+}
+
+function getErrorMessage(err: unknown): string {
+  return err instanceof Error ? err.message : String(err);
+}
+
+function buildQuestDetailContainer(
+  quest: HaribotQuest,
+  includeBackButton = false,
+  disabled = false,
+): ContainerBuilder {
+  const today = manilaDate();
+  const metaLines = [
+    `**Difficulty:** ${quest.difficulty}`,
+    `**Reward:** ${formatReward(quest)}`,
+    `**Guild:** ${quest.guild}`,
+    `**Expires:** ${formatExpiration(quest.expiresAt, today)}`,
+  ].join("\n");
+
+  const buttons: ButtonBuilder[] = [
+    new ButtonBuilder()
+      .setLabel("View quest in Notion")
+      .setStyle(ButtonStyle.Link)
+      .setURL(quest.url),
+  ];
+
+  if (includeBackButton) {
+    buttons.unshift(
+      new ButtonBuilder()
+        .setCustomId("quests_back")
+        .setLabel("← Back to Board")
+        .setStyle(ButtonStyle.Secondary)
+        .setDisabled(disabled),
+    );
+  }
+
+  return new ContainerBuilder()
+    .setAccentColor(ACCENT_COLOR)
+    .addTextDisplayComponents(
+      new TextDisplayBuilder().setContent(`## 🎮 HARIQUESTS\n### ${quest.title}`),
+    )
+    .addSeparatorComponents(new SeparatorBuilder().setDivider(true))
+    .addTextDisplayComponents(
+      new TextDisplayBuilder().setContent(truncate(quest.description, 1500)),
+    )
+    .addSeparatorComponents(new SeparatorBuilder().setDivider(true))
+    .addTextDisplayComponents(new TextDisplayBuilder().setContent(metaLines))
+    .addActionRowComponents(new ActionRowBuilder<ButtonBuilder>().addComponents(...buttons));
+}
+
+function buildQuestBoardContainer(
+  quests: HaribotQuest[],
+  page: number,
+  filters: { guild?: string | null; difficulty?: string | null },
+  disabled = false,
+): ContainerBuilder {
+  const totalPages = Math.max(1, Math.ceil(quests.length / PAGE_SIZE));
+  const safePage = Math.min(Math.max(0, page), totalPages - 1);
+  const slice = quests.slice(safePage * PAGE_SIZE, (safePage + 1) * PAGE_SIZE);
+  const today = manilaDate();
+
+  const filterLabels: string[] = [];
+  if (filters.guild) filterLabels.push(`Guild: **${filters.guild}**`);
+  if (filters.difficulty) filterLabels.push(`Difficulty: **${filters.difficulty}**`);
+  const filterSubtitle = filterLabels.length ? `\n*Filtered by ${filterLabels.join(" • ")}*` : "";
+
+  const container = new ContainerBuilder()
+    .setAccentColor(ACCENT_COLOR)
+    .addTextDisplayComponents(
+      new TextDisplayBuilder().setContent(
+        `[**GDGoC PLM Haribot Quests**](${HARIBOT_QUESTS_URL})${filterSubtitle}`,
+      ),
+    )
+    .addSeparatorComponents(new SeparatorBuilder().setDivider(true));
+
+  if (slice.length === 0) {
+    container.addTextDisplayComponents(
+      new TextDisplayBuilder().setContent(
+        "No approved, unexpired quests match your filters right now.",
+      ),
+    );
+    return container;
+  }
+
+  const listBody = slice
+    .map((quest, index) => {
+      const num = safePage * PAGE_SIZE + index + 1;
+      const exp = quest.expiresAt ? ` • Expires ${formatExpiration(quest.expiresAt, today)}` : "";
+      return [
+        `**${num}. [${quest.title}](${quest.url})**`,
+        `Guild: \`${quest.guild}\` • Difficulty: \`${quest.difficulty}\` • Reward: **${formatReward(quest)}**${exp}`,
+      ].join("\n");
+    })
+    .join("\n\n");
+
+  container.addTextDisplayComponents(new TextDisplayBuilder().setContent(truncate(listBody, 3500)));
+
+  const selectMenu = new StringSelectMenuBuilder()
+    .setCustomId("quests_select")
+    .setPlaceholder("Inspect a quest for full details & Notion link...")
+    .setDisabled(disabled)
+    .addOptions(
+      slice.map((quest) =>
+        new StringSelectMenuOptionBuilder()
+          .setLabel(truncate(quest.title, 100))
+          .setDescription(truncate(`${quest.difficulty} • ${formatReward(quest)}`, 100))
+          .setValue(quest.id),
+      ),
+    );
+
+  container.addActionRowComponents(
+    new ActionRowBuilder<StringSelectMenuBuilder>().addComponents(selectMenu),
+  );
+
+  if (totalPages > 1) {
+    const navRow = new ActionRowBuilder<ButtonBuilder>().addComponents(
+      new ButtonBuilder()
+        .setCustomId("quests_prev")
+        .setLabel("Previous")
+        .setStyle(ButtonStyle.Secondary)
+        .setDisabled(disabled || safePage === 0),
+      new ButtonBuilder()
+        .setCustomId("quests_page_indicator")
+        .setLabel(`Page ${safePage + 1} / ${totalPages}`)
+        .setStyle(ButtonStyle.Secondary)
+        .setDisabled(true),
+      new ButtonBuilder()
+        .setCustomId("quests_next")
+        .setLabel("Next")
+        .setStyle(ButtonStyle.Secondary)
+        .setDisabled(disabled || safePage >= totalPages - 1),
+    );
+    container.addActionRowComponents(navRow);
+  }
+
+  return container;
+}
+
+export function buildRemindersContainer(
+  expiringQuests: HaribotQuest[],
+  withinDays: number,
+  today = manilaDate(),
+): ContainerBuilder {
+  const lines = expiringQuests.slice(0, 10).map((quest) => {
+    const diff = quest.expiresAt ? daysBetween(today, quest.expiresAt) : withinDays;
+    const urgency =
+      diff === 0 ? "Expires today!" : diff === 1 ? "Expires tomorrow!" : `Expires in ${diff} days`;
+    return `• **[${quest.title}](${quest.url})** — ${urgency} (\`${quest.expiresAt}\`)\n  Guild: \`${quest.guild}\` • Reward: **${formatReward(quest)}**`;
+  });
+
+  return new ContainerBuilder()
+    .setAccentColor(REMINDER_COLOR)
+    .addTextDisplayComponents(
+      new TextDisplayBuilder().setContent(
+        `## ⏰ HARIQUESTS — Expiring Soon (Next ${withinDays} Day${withinDays === 1 ? "" : "s"})`,
+      ),
+    )
+    .addSeparatorComponents(new SeparatorBuilder().setDivider(true))
+    .addTextDisplayComponents(new TextDisplayBuilder().setContent(lines.join("\n\n")));
+}
+
+export async function postQuestExpirationReminders(
+  notion: NotionClient,
+  channel: SendableChannels,
+  withinDays = 3,
+): Promise<number> {
+  const today = manilaDate();
+  const cutoff = addDays(today, withinDays);
+  const quests = await fetchActiveQuests(notion, true);
+  const expiring = quests.filter(
+    (quest) => quest.expiresAt !== null && quest.expiresAt >= today && quest.expiresAt <= cutoff,
+  );
+
+  if (expiring.length === 0) return 0;
+
+  await channel.send({
+    flags: MessageFlags.IsComponentsV2,
+    components: [buildRemindersContainer(expiring, withinDays, today)],
+    allowedMentions: { parse: [] },
+  });
+
+  return expiring.length;
+}
+
+async function handleBoardSubcommand(
+  interaction: ChatInputCommandInteraction,
+  notion: NotionClient,
+) {
+  const guildFilter = interaction.options.getString("guild")?.trim() || null;
+  const difficultyFilter = interaction.options.getString("difficulty")?.trim() || null;
+
+  const allQuests = await fetchActiveQuests(notion);
+  const filtered = allQuests.filter((quest) => {
+    if (guildFilter && quest.guild.toLowerCase() !== guildFilter.toLowerCase()) return false;
+    if (difficultyFilter && quest.difficulty.toLowerCase() !== difficultyFilter.toLowerCase()) {
+      return false;
+    }
+    return true;
+  });
+
+  const totalPages = Math.max(1, Math.ceil(filtered.length / PAGE_SIZE));
+  let currentPage = 0;
+  let selectedQuest: HaribotQuest | null = null;
+
+  const response = await interaction.editReply({
+    flags: MessageFlags.IsComponentsV2,
+    components: [
+      buildQuestBoardContainer(filtered, currentPage, {
+        guild: guildFilter,
+        difficulty: difficultyFilter,
+      }),
+    ],
+    allowedMentions: { parse: [] },
+  });
+
+  if (filtered.length === 0) return;
+
+  const collector = response.createMessageComponentCollector({
+    time: COLLECTOR_TIMEOUT_MS,
+  });
+
+  collector.on("collect", async (i) => {
+    if (i.user.id !== interaction.user.id) {
+      return i.reply({
+        content: "Only the user who ran `/quests` can interact with this board.",
+        flags: MessageFlags.Ephemeral,
+      });
+    }
+
+    if (i.isStringSelectMenu() && i.customId === "quests_select") {
+      const quest = filtered.find((q) => q.id === i.values[0]);
+      if (!quest) return;
+      selectedQuest = quest;
+      return i.update({
+        components: [buildQuestDetailContainer(quest, true)],
+        allowedMentions: { parse: [] },
+      });
+    }
+
+    if (!i.isButton()) return;
+
+    if (i.customId === "quests_back") {
+      selectedQuest = null;
+    } else if (i.customId === "quests_prev") {
+      currentPage = Math.max(0, currentPage - 1);
+    } else if (i.customId === "quests_next") {
+      currentPage = Math.min(totalPages - 1, currentPage + 1);
+    }
+
+    return i.update({
+      components: [
+        buildQuestBoardContainer(filtered, currentPage, {
+          guild: guildFilter,
+          difficulty: difficultyFilter,
+        }),
+      ],
+      allowedMentions: { parse: [] },
+    });
+  });
+
+  collector.on("end", async () => {
+    try {
+      const disabledComponent = selectedQuest
+        ? buildQuestDetailContainer(selectedQuest, true, true)
+        : buildQuestBoardContainer(
+            filtered,
+            currentPage,
+            { guild: guildFilter, difficulty: difficultyFilter },
+            true,
+          );
+      await interaction.editReply({
+        components: [disabledComponent],
+        allowedMentions: { parse: [] },
+      });
+    } catch {}
+  });
+}
+
+async function handleDetailsSubcommand(
+  interaction: ChatInputCommandInteraction,
+  notion: NotionClient,
+) {
+  const query = interaction.options.getString("quest", true).trim();
+  const quests = await fetchActiveQuests(notion);
+
+  const exact =
+    quests.find((q) => q.id === query) ??
+    quests.find((q) => q.title.toLowerCase() === query.toLowerCase()) ??
+    quests.find((q) => q.title.toLowerCase().includes(query.toLowerCase()));
+
+  if (!exact) {
+    return interaction.editReply({
+      flags: MessageFlags.IsComponentsV2,
+      components: [
+        buildErrorContainer(
+          "## Quest Not Found",
+          `Could not find an approved, unexpired quest matching \`${query}\`. Try \`/quests board\` to browse active quests.`,
+        ),
+      ],
+    });
+  }
+
+  return interaction.editReply({
+    flags: MessageFlags.IsComponentsV2,
+    components: [buildQuestDetailContainer(exact)],
+    allowedMentions: { parse: [] },
+  });
+}
+
+async function handleRemindersSubcommand(
+  interaction: ChatInputCommandInteraction,
+  notion: NotionClient,
+) {
+  const hasPermission =
+    interaction.memberPermissions?.has(PermissionFlagsBits.ManageMessages) ||
+    interaction.memberPermissions?.has(PermissionFlagsBits.ManageGuild) ||
+    interaction.memberPermissions?.has(PermissionFlagsBits.Administrator);
+
+  if (!hasPermission) {
+    return interaction.editReply({
+      flags: MessageFlags.IsComponentsV2,
+      components: [
+        buildErrorContainer(
+          "## Permission Required",
+          "You need `Manage Messages` or `Manage Server` permissions to post quest reminders.",
+        ),
+      ],
+    });
+  }
+
+  const targetChannel = interaction.options.getChannel("channel") ?? interaction.channel;
+  const withinDays = interaction.options.getInteger("days") ?? 3;
+
+  if (!targetChannel || !("isSendable" in targetChannel) || !targetChannel.isSendable()) {
+    return interaction.editReply({
+      flags: MessageFlags.IsComponentsV2,
+      components: [
+        buildErrorContainer("## Invalid Channel", "Please choose a text or announcement channel."),
+      ],
+    });
+  }
+
+  const count = await postQuestExpirationReminders(notion, targetChannel, withinDays);
+
+  const summary =
+    count > 0
+      ? `Posted reminders for **${count}** quest${count === 1 ? "" : "s"} expiring within **${withinDays}** day${withinDays === 1 ? "" : "s"} to <#${targetChannel.id}>.`
+      : `No approved quests are expiring within the next **${withinDays}** day${withinDays === 1 ? "" : "s"}.`;
+
+  return interaction.editReply({
+    flags: MessageFlags.IsComponentsV2,
+    components: [
+      new ContainerBuilder()
+        .setAccentColor(ACCENT_COLOR)
+        .addTextDisplayComponents(new TextDisplayBuilder().setContent("## ⏰ Quest Reminders"))
+        .addSeparatorComponents(new SeparatorBuilder().setDivider(true))
+        .addTextDisplayComponents(new TextDisplayBuilder().setContent(summary)),
+    ],
+  });
+}
+
+const SORT_LABELS: Record<LeaderboardSort, string> = {
+  xp: "Overall XP",
+  gold: "Current Gold",
+  mana: "Mana",
+};
+
+function formatPlacement(position: number): string {
+  if (position === 1) return "🥇";
+  if (position === 2) return "🥈";
+  if (position === 3) return "🥉";
+  return `**#${position}**`;
+}
+
+function buildLeaderboardContainer(
+  profiles: HaribotProfile[],
+  page: number,
+  options: { guild?: string | null; sort: LeaderboardSort },
+  disabled = false,
+): ContainerBuilder {
+  const totalPages = Math.max(1, Math.ceil(profiles.length / LEADERBOARD_PAGE_SIZE));
+  const safePage = Math.min(Math.max(0, page), totalPages - 1);
+  const slice = profiles.slice(
+    safePage * LEADERBOARD_PAGE_SIZE,
+    (safePage + 1) * LEADERBOARD_PAGE_SIZE,
+  );
+
+  const metaParts = [
+    `Sorted by **${SORT_LABELS[options.sort]}**`,
+    `**${profiles.length}** adventurers`,
+  ];
+  if (options.guild) metaParts.unshift(`Guild: **${options.guild}**`);
+
+  const container = new ContainerBuilder()
+    .setAccentColor(ACCENT_COLOR)
+    .addTextDisplayComponents(
+      new TextDisplayBuilder().setContent(
+        `[**Leaderboards**](${HARIBOT_PROFILES_URL})\n*${metaParts.join(" • ")}*`,
+      ),
+    )
+    .addSeparatorComponents(new SeparatorBuilder().setDivider(true));
+
+  if (slice.length === 0) {
+    container.addTextDisplayComponents(
+      new TextDisplayBuilder().setContent("No user profiles match your filters right now."),
+    );
+    return container;
+  }
+
+  const listBody = slice
+    .map((profile, index) => {
+      const position = safePage * LEADERBOARD_PAGE_SIZE + index + 1;
+      const guildTag = profile.guilds.length > 0 ? ` | \`${profile.guilds.join(", ")}\`` : "";
+      return [
+        `${formatPlacement(position)} **[${profile.name}](${profile.url})**${guildTag}`,
+        `**${profile.xp.toLocaleString()} XP** | 🪙 ${profile.gold.toLocaleString()} Gold | 💧 ${profile.mana.toLocaleString()} Mana`,
+      ].join("\n");
+    })
+    .join("\n\n");
+
+  container.addTextDisplayComponents(new TextDisplayBuilder().setContent(truncate(listBody, 3500)));
+
+  if (totalPages > 1) {
+    const navRow = new ActionRowBuilder<ButtonBuilder>().addComponents(
+      new ButtonBuilder()
+        .setCustomId("leaderboard_prev")
+        .setLabel("Previous")
+        .setStyle(ButtonStyle.Secondary)
+        .setDisabled(disabled || safePage === 0),
+      new ButtonBuilder()
+        .setCustomId("leaderboard_page_indicator")
+        .setLabel(`Page ${safePage + 1} / ${totalPages}`)
+        .setStyle(ButtonStyle.Secondary)
+        .setDisabled(true),
+      new ButtonBuilder()
+        .setCustomId("leaderboard_next")
+        .setLabel("Next")
+        .setStyle(ButtonStyle.Secondary)
+        .setDisabled(disabled || safePage >= totalPages - 1),
+    );
+    container.addActionRowComponents(navRow);
+  }
+
+  return container;
+}
+
+async function handleLeaderboardSubcommand(
+  interaction: ChatInputCommandInteraction,
+  notion: NotionClient,
+) {
+  const guildFilter = interaction.options.getString("guild")?.trim() || null;
+  const sort = (interaction.options.getString("sort") as LeaderboardSort | null) ?? "xp";
+
+  const allProfiles = await fetchLeaderboard(notion);
+  const filtered = allProfiles
+    .filter((profile) => {
+      if (!guildFilter) return true;
+      return profile.guilds.some((g) => g.toLowerCase() === guildFilter.toLowerCase());
+    })
+    .sort((a, b) => {
+      if (sort === "gold") return b.gold - a.gold || b.xp - a.xp || a.name.localeCompare(b.name);
+      if (sort === "mana") return b.mana - a.mana || b.xp - a.xp || a.name.localeCompare(b.name);
+      return b.xp - a.xp || b.gold - a.gold || a.name.localeCompare(b.name);
+    });
+
+  const totalPages = Math.max(1, Math.ceil(filtered.length / LEADERBOARD_PAGE_SIZE));
+  let currentPage = 0;
+
+  const response = await interaction.editReply({
+    flags: MessageFlags.IsComponentsV2,
+    components: [
+      buildLeaderboardContainer(filtered, currentPage, {
+        guild: guildFilter,
+        sort,
+      }),
+    ],
+    allowedMentions: { parse: [] },
+  });
+
+  if (totalPages <= 1) return;
+
+  const collector = response.createMessageComponentCollector({
+    time: COLLECTOR_TIMEOUT_MS,
+  });
+
+  collector.on("collect", async (i) => {
+    if (i.user.id !== interaction.user.id) {
+      return i.reply({
+        content: "Only the user who ran `/quests leaderboard` can interact with this leaderboard.",
+        flags: MessageFlags.Ephemeral,
+      });
+    }
+
+    if (!i.isButton()) return;
+
+    if (i.customId === "leaderboard_prev") {
+      currentPage = Math.max(0, currentPage - 1);
+    } else if (i.customId === "leaderboard_next") {
+      currentPage = Math.min(totalPages - 1, currentPage + 1);
+    }
+
+    return i.update({
+      components: [
+        buildLeaderboardContainer(filtered, currentPage, {
+          guild: guildFilter,
+          sort,
+        }),
+      ],
+      allowedMentions: { parse: [] },
+    });
+  });
+
+  collector.on("end", async () => {
+    try {
+      await interaction.editReply({
+        components: [
+          buildLeaderboardContainer(filtered, currentPage, { guild: guildFilter, sort }, true),
+        ],
+        allowedMentions: { parse: [] },
+      });
+    } catch {}
+  });
+}
+
+const command: ChatCommand = {
+  tag: "notion",
+  usage: "/quests [board|details|reminders|leaderboard]",
+  data: new SlashCommandBuilder()
+    .setName("quests")
+    .setDescription(
+      "Browse Haribot Quests, view the leaderboard, inspect rewards, and post deadline reminders",
+    )
+    .addSubcommand((sub) =>
+      sub
+        .setName("board")
+        .setDescription("Browse approved, unexpired Haribot Quests")
+        .addStringOption((opt) =>
+          opt
+            .setName("guild")
+            .setDescription("Filter quests by guild")
+            .setAutocomplete(true)
+            .setRequired(false),
+        )
+        .addStringOption((opt) =>
+          opt
+            .setName("difficulty")
+            .setDescription("Filter quests by difficulty")
+            .setRequired(false)
+            .addChoices(
+              { name: "Easy", value: "Easy" },
+              { name: "Medium", value: "Medium" },
+              { name: "Hard", value: "Hard" },
+            ),
+        ),
+    )
+    .addSubcommand((sub) =>
+      sub
+        .setName("details")
+        .setDescription("View quest details, rewards, and claim link in Notion")
+        .addStringOption((opt) =>
+          opt
+            .setName("quest")
+            .setDescription("Quest to inspect")
+            .setAutocomplete(true)
+            .setRequired(true),
+        ),
+    )
+    .addSubcommand((sub) =>
+      sub
+        .setName("reminders")
+        .setDescription("Post upcoming quest expiration reminders to a channel")
+        .addChannelOption((opt) =>
+          opt
+            .setName("channel")
+            .setDescription("Channel to post reminders in (defaults to current channel)")
+            .addChannelTypes(ChannelType.GuildText, ChannelType.GuildAnnouncement)
+            .setRequired(false),
+        )
+        .addIntegerOption((opt) =>
+          opt
+            .setName("days")
+            .setDescription("Include quests expiring within this many days (default: 3)")
+            .setMinValue(1)
+            .setMaxValue(14)
+            .setRequired(false),
+        ),
+    )
+    .addSubcommand((sub) =>
+      sub
+        .setName("leaderboard")
+        .setDescription("View the Haribot Quests XP leaderboard")
+        .addStringOption((opt) =>
+          opt
+            .setName("guild")
+            .setDescription("Filter leaderboard by guild")
+            .setAutocomplete(true)
+            .setRequired(false),
+        )
+        .addStringOption((opt) =>
+          opt
+            .setName("sort")
+            .setDescription("Stat to rank adventurers by (default: Overall XP)")
+            .setRequired(false)
+            .addChoices(
+              { name: "Overall XP", value: "xp" },
+              { name: "Current Gold", value: "gold" },
+              { name: "Mana", value: "mana" },
+            ),
+        ),
+    ),
+
+  async autocomplete(interaction) {
+    const botClient = interaction.client as LuxieBotClient;
+    if (!botClient.notion) {
+      return interaction.respond([]);
+    }
+
+    try {
+      const subcommand = interaction.options.getSubcommand(false);
+      const focused = interaction.options.getFocused(true);
+      const query = focused.value.toLowerCase();
+
+      if (subcommand === "leaderboard" && focused.name === "guild") {
+        const profiles = await fetchLeaderboard(botClient.notion);
+        const guilds = Array.from(new Set(profiles.flatMap((p) => p.guilds))).sort((a, b) =>
+          a.localeCompare(b),
+        );
+        const matches = guilds
+          .filter((g) => g.toLowerCase().includes(query))
+          .slice(0, 25)
+          .map((g) => ({ name: g, value: g }));
+        return interaction.respond(matches);
+      }
+
+      const quests = await fetchActiveQuests(botClient.notion);
+
+      if (focused.name === "guild") {
+        const guilds = Array.from(new Set(quests.map((q) => q.guild))).sort((a, b) =>
+          a.localeCompare(b),
+        );
+        const matches = guilds
+          .filter((g) => g.toLowerCase().includes(query))
+          .slice(0, 25)
+          .map((g) => ({ name: g, value: g }));
+        return interaction.respond(matches);
+      }
+
+      if (focused.name === "quest") {
+        const matches = quests
+          .filter((q) => q.title.toLowerCase().includes(query))
+          .slice(0, 25)
+          .map((q) => ({ name: truncate(q.title, 100), value: q.id }));
+        return interaction.respond(matches);
+      }
+
+      return interaction.respond([]);
+    } catch {
+      return interaction.respond([]);
+    }
+  },
+
+  async execute(interaction) {
+    const subcommand = interaction.options.getSubcommand();
+    await interaction.deferReply({
+      flags: subcommand === "reminders" ? MessageFlags.Ephemeral : undefined,
+      withResponse: subcommand === "board" || subcommand === "leaderboard",
+    });
+
+    const botClient = interaction.client as LuxieBotClient;
+    if (!botClient.notion) {
+      return await interaction.editReply({
+        flags: MessageFlags.IsComponentsV2,
+        components: [
+          buildErrorContainer("## Notion Offline", "`NOTION_TOKEN` is not set in `.env`."),
+        ],
+      });
+    }
+
+    try {
+      if (subcommand === "board") {
+        return await handleBoardSubcommand(interaction, botClient.notion);
+      }
+      if (subcommand === "details") {
+        return await handleDetailsSubcommand(interaction, botClient.notion);
+      }
+      if (subcommand === "reminders") {
+        return await handleRemindersSubcommand(interaction, botClient.notion);
+      }
+      if (subcommand === "leaderboard") {
+        return await handleLeaderboardSubcommand(interaction, botClient.notion);
+      }
+    } catch (error) {
+      console.error("Failed to run /quests:", error);
+      return await interaction.editReply({
+        flags: MessageFlags.IsComponentsV2,
+        components: [
+          buildErrorContainer(
+            "## Notion Error",
+            `\`\`\`${truncate(getErrorMessage(error), 1500)}\`\`\``,
+          ),
+        ],
+      });
+    }
+  },
+};
+
+export default command;
