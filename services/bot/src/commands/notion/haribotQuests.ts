@@ -46,6 +46,7 @@ export interface HaribotQuest {
   rewardText: string | null;
   guild: string;
   expiresAt: string | null;
+  claimedByIds: string[];
   url: string;
 }
 
@@ -57,6 +58,9 @@ export interface HaribotProfile {
   gold: number;
   mana: number;
   guilds: string[];
+  notionUserIds: string[];
+  notionUserNames: string[];
+  recentQuestIds: string[];
   url: string;
 }
 
@@ -143,16 +147,37 @@ function extractNumber(prop: QuestProperty | undefined): number | null {
 }
 
 function extractPersonName(prop: QuestProperty | undefined): string {
-  if (!prop) return "";
+  return extractPeopleNames(prop)[0] ?? "";
+}
+
+function extractPeopleIds(prop: QuestProperty | undefined): string[] {
+  if (!prop) return [];
   if (prop.type === "people") {
-    return (
-      prop.people.map((person) => ("name" in person ? person.name?.trim() : "")).find(Boolean) ?? ""
-    );
+    return prop.people.map((person) => person.id);
+  }
+  if (prop.type === "created_by") {
+    return [prop.created_by.id];
+  }
+  return [];
+}
+
+function extractPeopleNames(prop: QuestProperty | undefined): string[] {
+  if (!prop) return [];
+  if (prop.type === "people") {
+    return prop.people
+      .map((person) => ("name" in person ? (person.name?.trim() ?? "") : ""))
+      .filter(Boolean);
   }
   if (prop.type === "created_by" && "name" in prop.created_by) {
-    return prop.created_by.name?.trim() ?? "";
+    const name = prop.created_by.name?.trim();
+    return name ? [name] : [];
   }
-  return "";
+  return [];
+}
+
+function extractRelationIds(prop: QuestProperty | undefined): string[] {
+  if (!prop || prop.type !== "relation") return [];
+  return prop.relation.map((rel) => rel.id);
 }
 
 function extractMultiSelect(prop: QuestProperty | undefined): string[] {
@@ -237,6 +262,10 @@ function parseQuestPage(page: PageObjectResponse): HaribotQuest {
     dateProp?.type === "date" ? (dateProp.date?.end ?? dateProp.date?.start ?? null) : null;
   const expiresAt = rawDate ? (rawDate.length === 10 ? rawDate : manilaDate(rawDate)) : null;
 
+  const claimedByIds = extractPeopleIds(
+    findProperty(props, ["Claimed by:", "Claimed by", "Claimed"]),
+  );
+
   return {
     id: page.id,
     title,
@@ -247,6 +276,7 @@ function parseQuestPage(page: PageObjectResponse): HaribotQuest {
     rewardText,
     guild,
     expiresAt,
+    claimedByIds,
     url: page.url,
   };
 }
@@ -322,12 +352,21 @@ export async function fetchActiveQuests(
 
 function parseProfilePage(page: PageObjectResponse): HaribotProfile {
   const props = page.properties;
+  const personProp = findProperty(props, ["Person"]);
+  const respondentProp = findProperty(props, ["Respondent"]);
 
   const name =
     extractText(findProperty(props, ["Name"])) ||
-    extractPersonName(findProperty(props, ["Person"])) ||
-    extractPersonName(findProperty(props, ["Respondent"])) ||
+    extractPersonName(personProp) ||
+    extractPersonName(respondentProp) ||
     "Unnamed Adventurer";
+
+  const notionUserIds = Array.from(
+    new Set([...extractPeopleIds(personProp), ...extractPeopleIds(respondentProp)]),
+  );
+  const notionUserNames = Array.from(
+    new Set([...extractPeopleNames(personProp), ...extractPeopleNames(respondentProp)]),
+  );
 
   return {
     id: page.id,
@@ -337,8 +376,56 @@ function parseProfilePage(page: PageObjectResponse): HaribotProfile {
     gold: extractNumber(findProperty(props, ["Current Gold", "Gold"])) ?? 0,
     mana: extractNumber(findProperty(props, ["Mana"])) ?? 0,
     guilds: extractMultiSelect(findProperty(props, ["Guild", "Guilds"])),
+    notionUserIds,
+    notionUserNames,
+    recentQuestIds: extractRelationIds(
+      findProperty(props, ["Recent Quest", "Recent Quests", "Claimed Quests"]),
+    ),
     url: page.url,
   };
+}
+
+function isQuestClaimedByProfile(quest: HaribotQuest, profile: HaribotProfile): boolean {
+  if (profile.recentQuestIds.includes(quest.id)) return true;
+  return quest.claimedByIds.some((id) => profile.notionUserIds.includes(id));
+}
+
+function findMatchingProfile(
+  profiles: HaribotProfile[],
+  query: string | null,
+  interaction: ChatInputCommandInteraction,
+): HaribotProfile | null {
+  if (query) {
+    const q = query.toLowerCase();
+    return (
+      profiles.find((p) => p.id === query) ??
+      profiles.find((p) => p.name.toLowerCase() === q) ??
+      profiles.find((p) => p.notionUserNames.some((n) => n.toLowerCase() === q)) ??
+      profiles.find((p) => p.name.toLowerCase().includes(q)) ??
+      null
+    );
+  }
+
+  const memberDisplayName =
+    interaction.member && "displayName" in interaction.member
+      ? interaction.member.displayName
+      : null;
+  const candidates = [
+    memberDisplayName,
+    interaction.user.globalName,
+    interaction.user.username,
+  ]
+    .map((value) => value?.trim().toLowerCase())
+    .filter((value): value is string => Boolean(value));
+
+  for (const candidate of candidates) {
+    const match =
+      profiles.find((p) => p.name.toLowerCase() === candidate) ??
+      profiles.find((p) => p.notionUserNames.some((n) => n.toLowerCase() === candidate));
+    if (match) return match;
+  }
+
+  return null;
 }
 
 export async function fetchLeaderboard(
@@ -375,6 +462,57 @@ export async function fetchLeaderboard(
     expiresAt: now + CACHE_TTL_MS,
   };
   return profiles;
+}
+
+function buildPaginationRow(
+  prefix: string,
+  safePage: number,
+  totalPages: number,
+  disabled = false,
+): ActionRowBuilder<ButtonBuilder> {
+  const isFirst = disabled || safePage === 0;
+  const isLast = disabled || safePage >= totalPages - 1;
+
+  return new ActionRowBuilder<ButtonBuilder>().addComponents(
+    new ButtonBuilder()
+      .setCustomId(`${prefix}_first`)
+      .setLabel("◀◀\uFE0E")
+      .setStyle(ButtonStyle.Secondary)
+      .setDisabled(isFirst),
+    new ButtonBuilder()
+      .setCustomId(`${prefix}_prev`)
+      .setLabel("◀\uFE0E")
+      .setStyle(ButtonStyle.Secondary)
+      .setDisabled(isFirst),
+    new ButtonBuilder()
+      .setCustomId(`${prefix}_page_indicator`)
+      .setLabel(`${safePage + 1}/${totalPages}`)
+      .setStyle(ButtonStyle.Secondary)
+      .setDisabled(true),
+    new ButtonBuilder()
+      .setCustomId(`${prefix}_next`)
+      .setLabel("▶\uFE0E")
+      .setStyle(ButtonStyle.Secondary)
+      .setDisabled(isLast),
+    new ButtonBuilder()
+      .setCustomId(`${prefix}_last`)
+      .setLabel("▶▶\uFE0E")
+      .setStyle(ButtonStyle.Secondary)
+      .setDisabled(isLast),
+  );
+}
+
+function resolvePaginationPage(
+  customId: string,
+  prefix: string,
+  currentPage: number,
+  totalPages: number,
+): number {
+  if (customId === `${prefix}_first`) return 0;
+  if (customId === `${prefix}_prev`) return Math.max(0, currentPage - 1);
+  if (customId === `${prefix}_next`) return Math.min(totalPages - 1, currentPage + 1);
+  if (customId === `${prefix}_last`) return totalPages - 1;
+  return currentPage;
 }
 
 function buildErrorContainer(title: string, message: string): ContainerBuilder {
@@ -436,7 +574,7 @@ function buildQuestDetailContainer(
 function buildQuestBoardContainer(
   quests: HaribotQuest[],
   page: number,
-  filters: { guild?: string | null; difficulty?: string | null },
+  filters: { guild?: string | null; difficulty?: string | null; player?: string | null },
   disabled = false,
 ): ContainerBuilder {
   const totalPages = Math.max(1, Math.ceil(quests.length / PAGE_SIZE));
@@ -447,7 +585,8 @@ function buildQuestBoardContainer(
   const filterLabels: string[] = [];
   if (filters.guild) filterLabels.push(`Guild: **${filters.guild}**`);
   if (filters.difficulty) filterLabels.push(`Difficulty: **${filters.difficulty}**`);
-  const filterSubtitle = filterLabels.length ? `\n*Filtered by ${filterLabels.join(" • ")}*` : "";
+  if (filters.player) filterLabels.push(`Hiding claimed for **${filters.player}**`);
+  const filterSubtitle = filterLabels.length ? `\n*${filterLabels.join(" • ")}*` : "";
 
   const container = new ContainerBuilder()
     .setAccentColor(ACCENT_COLOR)
@@ -498,24 +637,7 @@ function buildQuestBoardContainer(
   );
 
   if (totalPages > 1) {
-    const navRow = new ActionRowBuilder<ButtonBuilder>().addComponents(
-      new ButtonBuilder()
-        .setCustomId("quests_prev")
-        .setLabel("Previous")
-        .setStyle(ButtonStyle.Secondary)
-        .setDisabled(disabled || safePage === 0),
-      new ButtonBuilder()
-        .setCustomId("quests_page_indicator")
-        .setLabel(`Page ${safePage + 1} / ${totalPages}`)
-        .setStyle(ButtonStyle.Secondary)
-        .setDisabled(true),
-      new ButtonBuilder()
-        .setCustomId("quests_next")
-        .setLabel("Next")
-        .setStyle(ButtonStyle.Secondary)
-        .setDisabled(disabled || safePage >= totalPages - 1),
-    );
-    container.addActionRowComponents(navRow);
+    container.addActionRowComponents(buildPaginationRow("quests", safePage, totalPages, disabled));
   }
 
   return container;
@@ -573,13 +695,38 @@ async function handleBoardSubcommand(
 ) {
   const guildFilter = interaction.options.getString("guild")?.trim() || null;
   const difficultyFilter = interaction.options.getString("difficulty")?.trim() || null;
+  const playerQuery = interaction.options.getString("player")?.trim() || null;
 
-  const allQuests = await fetchActiveQuests(notion);
+  const [allQuests, profiles] = await Promise.all([
+    fetchActiveQuests(notion),
+    fetchLeaderboard(notion),
+  ]);
+
+  const activeProfile = findMatchingProfile(profiles, playerQuery, interaction);
+  if (playerQuery && !activeProfile) {
+    return interaction.editReply({
+      flags: MessageFlags.IsComponentsV2,
+      components: [
+        buildErrorContainer(
+          "## Profile Not Found",
+          `Could not find a Notion profile matching \`${playerQuery}\`.`,
+        ),
+      ],
+    });
+  }
+
+  const boardFilters = {
+    guild: guildFilter,
+    difficulty: difficultyFilter,
+    player: activeProfile?.name ?? null,
+  };
+
   const filtered = allQuests.filter((quest) => {
     if (guildFilter && quest.guild.toLowerCase() !== guildFilter.toLowerCase()) return false;
     if (difficultyFilter && quest.difficulty.toLowerCase() !== difficultyFilter.toLowerCase()) {
       return false;
     }
+    if (activeProfile && isQuestClaimedByProfile(quest, activeProfile)) return false;
     return true;
   });
 
@@ -589,12 +736,7 @@ async function handleBoardSubcommand(
 
   const response = await interaction.editReply({
     flags: MessageFlags.IsComponentsV2,
-    components: [
-      buildQuestBoardContainer(filtered, currentPage, {
-        guild: guildFilter,
-        difficulty: difficultyFilter,
-      }),
-    ],
+    components: [buildQuestBoardContainer(filtered, currentPage, boardFilters)],
     allowedMentions: { parse: [] },
   });
 
@@ -626,19 +768,12 @@ async function handleBoardSubcommand(
 
     if (i.customId === "quests_back") {
       selectedQuest = null;
-    } else if (i.customId === "quests_prev") {
-      currentPage = Math.max(0, currentPage - 1);
-    } else if (i.customId === "quests_next") {
-      currentPage = Math.min(totalPages - 1, currentPage + 1);
+    } else {
+      currentPage = resolvePaginationPage(i.customId, "quests", currentPage, totalPages);
     }
 
     return i.update({
-      components: [
-        buildQuestBoardContainer(filtered, currentPage, {
-          guild: guildFilter,
-          difficulty: difficultyFilter,
-        }),
-      ],
+      components: [buildQuestBoardContainer(filtered, currentPage, boardFilters)],
       allowedMentions: { parse: [] },
     });
   });
@@ -647,12 +782,7 @@ async function handleBoardSubcommand(
     try {
       const disabledComponent = selectedQuest
         ? buildQuestDetailContainer(selectedQuest, true, true)
-        : buildQuestBoardContainer(
-            filtered,
-            currentPage,
-            { guild: guildFilter, difficulty: difficultyFilter },
-            true,
-          );
+        : buildQuestBoardContainer(filtered, currentPage, boardFilters, true);
       await interaction.editReply({
         components: [disabledComponent],
         allowedMentions: { parse: [] },
@@ -754,7 +884,7 @@ function formatPlacement(position: number): string {
   if (position === 1) return "🥇";
   if (position === 2) return "🥈";
   if (position === 3) return "🥉";
-  return `**#${position}**`;
+  return `**${position}.**`;
 }
 
 function buildLeaderboardContainer(
@@ -772,7 +902,7 @@ function buildLeaderboardContainer(
 
   const metaParts = [
     `Sorted by **${SORT_LABELS[options.sort]}**`,
-    `**${profiles.length}** adventurers`,
+    `**${profiles.length}** players`,
   ];
   if (options.guild) metaParts.unshift(`Guild: **${options.guild}**`);
 
@@ -806,24 +936,9 @@ function buildLeaderboardContainer(
   container.addTextDisplayComponents(new TextDisplayBuilder().setContent(truncate(listBody, 3500)));
 
   if (totalPages > 1) {
-    const navRow = new ActionRowBuilder<ButtonBuilder>().addComponents(
-      new ButtonBuilder()
-        .setCustomId("leaderboard_prev")
-        .setLabel("Previous")
-        .setStyle(ButtonStyle.Secondary)
-        .setDisabled(disabled || safePage === 0),
-      new ButtonBuilder()
-        .setCustomId("leaderboard_page_indicator")
-        .setLabel(`Page ${safePage + 1} / ${totalPages}`)
-        .setStyle(ButtonStyle.Secondary)
-        .setDisabled(true),
-      new ButtonBuilder()
-        .setCustomId("leaderboard_next")
-        .setLabel("Next")
-        .setStyle(ButtonStyle.Secondary)
-        .setDisabled(disabled || safePage >= totalPages - 1),
+    container.addActionRowComponents(
+      buildPaginationRow("leaderboard", safePage, totalPages, disabled),
     );
-    container.addActionRowComponents(navRow);
   }
 
   return container;
@@ -878,11 +993,7 @@ async function handleLeaderboardSubcommand(
 
     if (!i.isButton()) return;
 
-    if (i.customId === "leaderboard_prev") {
-      currentPage = Math.max(0, currentPage - 1);
-    } else if (i.customId === "leaderboard_next") {
-      currentPage = Math.min(totalPages - 1, currentPage + 1);
-    }
+    currentPage = resolvePaginationPage(i.customId, "leaderboard", currentPage, totalPages);
 
     return i.update({
       components: [
@@ -936,6 +1047,13 @@ const command: ChatCommand = {
               { name: "Medium", value: "Medium" },
               { name: "Hard", value: "Hard" },
             ),
+        )
+        .addStringOption((opt) =>
+          opt
+            .setName("player")
+            .setDescription("Hide quests already claimed by this Notion profile")
+            .setAutocomplete(true)
+            .setRequired(false),
         ),
     )
     .addSubcommand((sub) =>
@@ -1005,8 +1123,20 @@ const command: ChatCommand = {
       const focused = interaction.options.getFocused(true);
       const query = focused.value.toLowerCase();
 
-      if (subcommand === "leaderboard" && focused.name === "guild") {
+      if (focused.name === "player" || (subcommand === "leaderboard" && focused.name === "guild")) {
         const profiles = await fetchLeaderboard(botClient.notion);
+        if (focused.name === "player") {
+          const matches = profiles
+            .filter(
+              (p) =>
+                p.name.toLowerCase().includes(query) ||
+                p.notionUserNames.some((n) => n.toLowerCase().includes(query)),
+            )
+            .slice(0, 25)
+            .map((p) => ({ name: truncate(p.name, 100), value: p.id }));
+          return interaction.respond(matches);
+        }
+
         const guilds = Array.from(new Set(profiles.flatMap((p) => p.guilds))).sort((a, b) =>
           a.localeCompare(b),
         );
