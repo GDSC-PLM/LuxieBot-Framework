@@ -252,11 +252,22 @@ function parseQuestPage(page: PageObjectResponse): HaribotQuest {
   const difficulty =
     extractText(findProperty(props, ["Difficulty", "Level", "Tier"])) || "Unspecified";
   const guild =
-    extractText(findProperty(props, ["Guild", "Guild Type", "Department", "Track"])) || "General";
+    extractText(
+      findProperty(props, ["Guild", "Guild Type", "Quest Type", "Department", "Track"]),
+    ) || "General";
 
-  const xp = extractNumber(findProperty(props, ["XP", "XP Reward", "Experience"]));
-  const gold = extractNumber(findProperty(props, ["Gold", "Gold Reward", "Coins"]));
-  const rewardText = extractText(findProperty(props, ["Reward", "Rewards", "Prize"])) || null;
+  const xp = extractNumber(findProperty(props, ["XP Amount", "XP", "XP Reward", "Experience"]));
+  const gold = extractNumber(findProperty(props, ["Gold Amount", "Gold", "Gold Reward", "Coins"]));
+  const rewardText =
+    extractText(findProperty(props, ["Reward", "Rewards", "Prize"])) ||
+    [
+      extractText(findProperty(props, ["XP Reward"])),
+      extractText(findProperty(props, ["Gold Reward"])),
+      extractText(findProperty(props, ["Mana Reward"])),
+    ]
+      .filter(Boolean)
+      .join(" + ") ||
+    null;
 
   const dateProp = findProperty(props, [
     "Expiration",
@@ -568,9 +579,7 @@ function buildQuestDetailContainer(
 
   return new ContainerBuilder()
     .setAccentColor(ACCENT_COLOR)
-    .addTextDisplayComponents(
-      new TextDisplayBuilder().setContent(`## 🎮 HARIQUESTS\n### ${quest.title}`),
-    )
+    .addTextDisplayComponents(new TextDisplayBuilder().setContent(`## ${quest.title}`))
     .addSeparatorComponents(new SeparatorBuilder().setDivider(true))
     .addTextDisplayComponents(
       new TextDisplayBuilder().setContent(truncate(quest.description, 1500)),
@@ -605,7 +614,7 @@ function buildQuestBoardContainer(
     .setAccentColor(ACCENT_COLOR)
     .addTextDisplayComponents(
       new TextDisplayBuilder().setContent(
-        `[**GDGoC PLM Haribot Quests**](${HARIBOT_QUESTS_URL})${filterSubtitle}`,
+        `[**Haribot Quests**](${HARIBOT_QUESTS_URL})${filterSubtitle}`,
       ),
     )
     .addSeparatorComponents(new SeparatorBuilder().setDivider(true));
@@ -624,8 +633,8 @@ function buildQuestBoardContainer(
       const num = safePage * PAGE_SIZE + index + 1;
       const exp = quest.expiresAt ? ` | Expires ${formatExpiration(quest.expiresAt, today)}` : "";
       return [
-        `**${num}. [${quest.title}](${quest.url})**`,
-        `Guild: \`${quest.guild}\` | Difficulty: \`${quest.difficulty}\` | Reward: **${formatReward(quest)}**${exp}`,
+        `**${num}.** **[${quest.title}](${quest.url})**`,
+        `-# Guild: \`${quest.guild}\` | Difficulty: \`${quest.difficulty}\` | Reward: **${formatReward(quest)}**${exp}`,
       ].join("\n");
     })
     .join("\n\n");
