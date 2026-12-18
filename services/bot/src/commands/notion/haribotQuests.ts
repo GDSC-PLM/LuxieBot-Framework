@@ -634,7 +634,7 @@ function buildQuestBoardContainer(
 
   const selectMenu = new StringSelectMenuBuilder()
     .setCustomId("quests_select")
-    .setPlaceholder("Inspect a quest for full details & Notion link...")
+    .setPlaceholder("Inspect a quest")
     .setDisabled(disabled)
     .addOptions(
       slice.map((quest) =>
