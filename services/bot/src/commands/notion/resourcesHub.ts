@@ -268,7 +268,7 @@ function buildButtons(activeTab: "overview" | "resources", disabled = false) {
 
 function buildContainer(activeTab: "overview" | "resources", content: string, disabled = false) {
   const container = new ContainerBuilder()
-    .setAccentColor(0x2f3438)
+    .setAccentColor(0xfbec5d)
     .addTextDisplayComponents(
       new TextDisplayBuilder().setContent(`[**GDGoC PLM Resources Hub**](${RESOURCES_HUB_URL})`),
     )

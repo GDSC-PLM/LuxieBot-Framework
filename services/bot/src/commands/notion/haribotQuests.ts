@@ -24,7 +24,7 @@ const HARIBOT_QUESTS_DATA_SOURCE_ID = "27bc5d8d-20d0-808a-8c85-000b7c543c81";
 const HARIBOT_PROFILES_URL = "https://app.notion.com/p/27bc5d8d20d080239921fb9805c3fe88";
 const HARIBOT_PROFILES_DATA_SOURCE_ID = "27bc5d8d-20d0-8005-bf88-000b02430521";
 
-const ACCENT_COLOR = 0x2f3438;
+const ACCENT_COLOR = 0xfbec5d;
 const REMINDER_COLOR = 0xfbbc04;
 const ERROR_COLOR = 0xff0000;
 const MANILA_OFFSET_MS = 8 * 60 * 60 * 1000;
@@ -1073,7 +1073,7 @@ const command: ChatCommand = {
         .addStringOption((opt) =>
           opt
             .setName("player")
-            .setDescription("Hide quests already claimed by this Notion profile")
+            .setDescription("Hide quests already claimed by this Notion user")
             .setAutocomplete(true)
             .setRequired(false),
         ),
