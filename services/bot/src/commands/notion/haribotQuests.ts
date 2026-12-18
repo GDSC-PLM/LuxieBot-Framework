@@ -46,6 +46,7 @@ export interface HaribotQuest {
   rewardText: string | null;
   guild: string;
   expiresAt: string | null;
+  expiresAtTimestamp: number | null;
   claimedByIds: string[];
   url: string;
 }
@@ -100,25 +101,33 @@ function findProperty(
   const entries = Object.entries(properties);
   for (const candidate of candidates) {
     const target = candidate.toLowerCase();
-    const match = entries.find(([key]) => key.toLowerCase() === target);
+    const match = entries.find(([key]) => key.trim().toLowerCase() === target);
     if (match) return match[1];
   }
   return undefined;
+}
+
+function joinRichText(
+  items: Array<{
+    type: string;
+    plain_text: string;
+    mention?: { type: string };
+  }>,
+): string {
+  return items
+    .filter((t) => !(t.type === "mention" && t.mention?.type === "custom_emoji"))
+    .map((t) => t.plain_text)
+    .join("")
+    .trim();
 }
 
 function extractText(prop: QuestProperty | undefined): string {
   if (!prop) return "";
   switch (prop.type) {
     case "title":
-      return prop.title
-        .map((t) => t.plain_text)
-        .join("")
-        .trim();
+      return joinRichText(prop.title);
     case "rich_text":
-      return prop.rich_text
-        .map((t) => t.plain_text)
-        .join("")
-        .trim();
+      return joinRichText(prop.rich_text);
     case "select":
       return prop.select?.name?.trim() ?? "";
     case "status":
@@ -250,6 +259,7 @@ function parseQuestPage(page: PageObjectResponse): HaribotQuest {
   const rewardText = extractText(findProperty(props, ["Reward", "Rewards", "Prize"])) || null;
 
   const dateProp = findProperty(props, [
+    "Expiration",
     "Expiration Date",
     "Expires",
     "Expiry",
@@ -261,6 +271,7 @@ function parseQuestPage(page: PageObjectResponse): HaribotQuest {
   const rawDate =
     dateProp?.type === "date" ? (dateProp.date?.end ?? dateProp.date?.start ?? null) : null;
   const expiresAt = rawDate ? (rawDate.length === 10 ? rawDate : manilaDate(rawDate)) : null;
+  const expiresAtTimestamp = rawDate && rawDate.includes("T") ? new Date(rawDate).getTime() : null;
 
   const claimedByIds = extractPeopleIds(
     findProperty(props, ["Claimed by:", "Claimed by", "Claimed"]),
@@ -276,6 +287,7 @@ function parseQuestPage(page: PageObjectResponse): HaribotQuest {
     rewardText,
     guild,
     expiresAt,
+    expiresAtTimestamp,
     claimedByIds,
     url: page.url,
   };
@@ -329,6 +341,7 @@ export async function fetchActiveQuests(
 
       const quest = parseQuestPage(page);
       if (quest.expiresAt && quest.expiresAt < today) continue;
+      if (quest.expiresAtTimestamp !== null && quest.expiresAtTimestamp < now) continue;
 
       quests.push(quest);
     }
@@ -410,11 +423,7 @@ function findMatchingProfile(
     interaction.member && "displayName" in interaction.member
       ? interaction.member.displayName
       : null;
-  const candidates = [
-    memberDisplayName,
-    interaction.user.globalName,
-    interaction.user.username,
-  ]
+  const candidates = [memberDisplayName, interaction.user.globalName, interaction.user.username]
     .map((value) => value?.trim().toLowerCase())
     .filter((value): value is string => Boolean(value));
 
@@ -574,7 +583,11 @@ function buildQuestDetailContainer(
 function buildQuestBoardContainer(
   quests: HaribotQuest[],
   page: number,
-  filters: { guild?: string | null; difficulty?: string | null; player?: string | null },
+  filters: {
+    guild?: string | null;
+    difficulty?: string | null;
+    player?: string | null;
+  },
   disabled = false,
 ): ContainerBuilder {
   const totalPages = Math.max(1, Math.ceil(quests.length / PAGE_SIZE));
@@ -586,7 +599,7 @@ function buildQuestBoardContainer(
   if (filters.guild) filterLabels.push(`Guild: **${filters.guild}**`);
   if (filters.difficulty) filterLabels.push(`Difficulty: **${filters.difficulty}**`);
   if (filters.player) filterLabels.push(`Hiding claimed for **${filters.player}**`);
-  const filterSubtitle = filterLabels.length ? `\n*${filterLabels.join(" • ")}*` : "";
+  const filterSubtitle = filterLabels.length ? `\n*${filterLabels.join(" | ")}*` : "";
 
   const container = new ContainerBuilder()
     .setAccentColor(ACCENT_COLOR)
@@ -609,10 +622,10 @@ function buildQuestBoardContainer(
   const listBody = slice
     .map((quest, index) => {
       const num = safePage * PAGE_SIZE + index + 1;
-      const exp = quest.expiresAt ? ` • Expires ${formatExpiration(quest.expiresAt, today)}` : "";
+      const exp = quest.expiresAt ? ` | Expires ${formatExpiration(quest.expiresAt, today)}` : "";
       return [
         `**${num}. [${quest.title}](${quest.url})**`,
-        `Guild: \`${quest.guild}\` • Difficulty: \`${quest.difficulty}\` • Reward: **${formatReward(quest)}**${exp}`,
+        `Guild: \`${quest.guild}\` | Difficulty: \`${quest.difficulty}\` | Reward: **${formatReward(quest)}**${exp}`,
       ].join("\n");
     })
     .join("\n\n");
@@ -627,7 +640,7 @@ function buildQuestBoardContainer(
       slice.map((quest) =>
         new StringSelectMenuOptionBuilder()
           .setLabel(truncate(quest.title, 100))
-          .setDescription(truncate(`${quest.difficulty} • ${formatReward(quest)}`, 100))
+          .setDescription(truncate(`${quest.difficulty} | ${formatReward(quest)}`, 100))
           .setValue(quest.id),
       ),
     );
@@ -652,7 +665,7 @@ export function buildRemindersContainer(
     const diff = quest.expiresAt ? daysBetween(today, quest.expiresAt) : withinDays;
     const urgency =
       diff === 0 ? "Expires today!" : diff === 1 ? "Expires tomorrow!" : `Expires in ${diff} days`;
-    return `• **[${quest.title}](${quest.url})** — ${urgency} (\`${quest.expiresAt}\`)\n  Guild: \`${quest.guild}\` • Reward: **${formatReward(quest)}**`;
+    return `| **[${quest.title}](${quest.url})** — ${urgency} (\`${quest.expiresAt}\`)\n  Guild: \`${quest.guild}\` | Reward: **${formatReward(quest)}**`;
   });
 
   return new ContainerBuilder()
@@ -910,7 +923,7 @@ function buildLeaderboardContainer(
     .setAccentColor(ACCENT_COLOR)
     .addTextDisplayComponents(
       new TextDisplayBuilder().setContent(
-        `[**Leaderboards**](${HARIBOT_PROFILES_URL})\n*${metaParts.join(" • ")}*`,
+        `[**Leaderboards**](${HARIBOT_PROFILES_URL})\n*${metaParts.join(" | ")}*`,
       ),
     )
     .addSeparatorComponents(new SeparatorBuilder().setDivider(true));
