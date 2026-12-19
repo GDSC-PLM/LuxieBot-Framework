@@ -554,24 +554,21 @@ function buildQuestDetailContainer(
 ): ContainerBuilder {
   const today = manilaDate();
   const metaLines = [
-    `**Difficulty:** ${quest.difficulty}`,
-    `**Reward:** ${formatReward(quest)}`,
-    `**Guild:** ${quest.guild}`,
-    `**Expires:** ${formatExpiration(quest.expiresAt, today)}`,
+    `Guild: \`${quest.guild}\``,
+    `Difficulty: \`${quest.difficulty}\``,
+    `Reward: \`${formatReward(quest)}\``,
+    `Expires: \`${formatExpiration(quest.expiresAt, today)}\``,
   ].join("\n");
 
   const buttons: ButtonBuilder[] = [
-    new ButtonBuilder()
-      .setLabel("View quest in Notion")
-      .setStyle(ButtonStyle.Link)
-      .setURL(quest.url),
+    new ButtonBuilder().setLabel("Notion").setStyle(ButtonStyle.Link).setURL(quest.url),
   ];
 
   if (includeBackButton) {
     buttons.unshift(
       new ButtonBuilder()
         .setCustomId("quests_back")
-        .setLabel("← Back to Board")
+        .setLabel("◀")
         .setStyle(ButtonStyle.Secondary)
         .setDisabled(disabled),
     );
@@ -634,7 +631,7 @@ function buildQuestBoardContainer(
       const exp = quest.expiresAt ? ` | Expires ${formatExpiration(quest.expiresAt, today)}` : "";
       return [
         `**${num}.** **[${quest.title}](${quest.url})**`,
-        `-# Guild: \`${quest.guild}\` | Difficulty: \`${quest.difficulty}\` | Reward: **${formatReward(quest)}**${exp}`,
+        `-# Guild: \`${quest.guild}\` | Difficulty: \`${quest.difficulty}\` | Reward: \`${formatReward(quest)}${exp}\``,
       ].join("\n");
     })
     .join("\n\n");
@@ -950,7 +947,7 @@ function buildLeaderboardContainer(
       const guildTag = profile.guilds.length > 0 ? ` | \`${profile.guilds.join(", ")}\`` : "";
       return [
         `${formatPlacement(position)} **[${profile.name}](${profile.url})**${guildTag}`,
-        `**${profile.xp.toLocaleString()} XP** | 🪙 ${profile.gold.toLocaleString()} Gold | 💧 ${profile.mana.toLocaleString()} Mana`,
+        `**${profile.xp.toLocaleString()} XP** | 🪙 ${profile.gold.toLocaleString()} Gold | 🔮 ${profile.mana.toLocaleString()} Mana`,
       ].join("\n");
     })
     .join("\n\n");
