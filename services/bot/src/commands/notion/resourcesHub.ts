@@ -15,6 +15,8 @@ import {
   StringSelectMenuBuilder,
   StringSelectMenuOptionBuilder,
   FileUploadBuilder,
+  SectionBuilder,
+  ThumbnailBuilder,
   type ButtonInteraction,
 } from "discord.js";
 import { type Client as NotionClient } from "@notionhq/client";
@@ -94,12 +96,15 @@ const CATEGORY_OPTIONS = [
   },
 ] as const;
 
+const RESOURCES_PER_PAGE = 5;
+
 interface ResourceItem {
   title: string;
   url: string;
   category: string;
   about: string;
   submittedBy: string;
+  coverUrl?: string;
 }
 
 interface CreateResourceInput {
@@ -156,7 +161,22 @@ async function fetchResources(notion: any) {
       const about = props["About"].rich_text.map((t: any) => t.plain_text).join("");
       const submittedBy = props["Submitted By"].people.map((u: any) => u.name).join(", ");
 
-      items.push({ title, url, category, about, submittedBy });
+      const coverFile = props["Cover Photo"]?.files?.[0];
+      const coverFromProp =
+        coverFile?.type === "external"
+          ? coverFile.external?.url
+          : coverFile?.type === "file"
+            ? coverFile.file?.url
+            : undefined;
+      const coverFromPage =
+        row.cover?.type === "external"
+          ? row.cover.external?.url
+          : row.cover?.type === "file"
+            ? row.cover.file?.url
+            : undefined;
+      const coverUrl = coverFromProp ?? coverFromPage;
+
+      items.push({ title, url, category, about, submittedBy, coverUrl });
     }
     return items;
   } catch {
@@ -231,26 +251,18 @@ async function addResource(notion: NotionClient, input: CreateResourceInput) {
   });
 }
 
-function formatResources(resources: ResourceItem[]): string {
-  if (resources.length === 0) {
-    return "*No resources have been submitted yet.*";
-  }
-
-  return resources
-    .map((r: ResourceItem, i: number): string => {
-      const link = `[${r.title}](${r.url})`;
-      const metadata = `**Category:** \`${r.category}\`\n**By:** \`${r.submittedBy}\``;
-      const description = `\n> ${r.about}`;
-      return `### ${i + 1}. ${link}\n${metadata}${description}`;
-    })
-    .join("\n\n");
+function formatSingleResource(r: ResourceItem, index: number): string {
+  const link = `[${r.title}](${r.url})`;
+  const metadata = `**Category:** \`${r.category}\`\n**By:** \`${r.submittedBy}\``;
+  const description = `\n> ${r.about}`;
+  return `### ${index + 1}. ${link}\n${metadata}${description}`;
 }
 
 function buildButtons(activeTab: "overview" | "resources", disabled = false) {
   return new ActionRowBuilder<ButtonBuilder>().addComponents(
     new ButtonBuilder()
       .setCustomId("tab_resources")
-      .setLabel(`Resources`)
+      .setLabel("Resources")
       .setStyle(activeTab === "resources" ? ButtonStyle.Primary : ButtonStyle.Secondary)
       .setDisabled(disabled || activeTab === "resources"),
     new ButtonBuilder()
@@ -266,14 +278,85 @@ function buildButtons(activeTab: "overview" | "resources", disabled = false) {
   );
 }
 
-function buildContainer(activeTab: "overview" | "resources", content: string, disabled = false) {
+function buildPaginationRow(page: number, totalPages: number, disabled = false) {
+  const safePage = Math.min(Math.max(0, page), totalPages - 1);
+  const isFirst = disabled || safePage <= 0;
+  const isLast = disabled || safePage >= totalPages - 1;
+
+  return new ActionRowBuilder<ButtonBuilder>().addComponents(
+    new ButtonBuilder()
+      .setCustomId("res_first")
+      .setLabel("◀◀\uFE0E")
+      .setStyle(ButtonStyle.Secondary)
+      .setDisabled(isFirst),
+    new ButtonBuilder()
+      .setCustomId("res_prev")
+      .setLabel("◀\uFE0E")
+      .setStyle(ButtonStyle.Secondary)
+      .setDisabled(isFirst),
+    new ButtonBuilder()
+      .setCustomId("res_page_indicator")
+      .setLabel(`${safePage + 1}/${totalPages}`)
+      .setStyle(ButtonStyle.Secondary)
+      .setDisabled(true),
+    new ButtonBuilder()
+      .setCustomId("res_next")
+      .setLabel("▶\uFE0E")
+      .setStyle(ButtonStyle.Secondary)
+      .setDisabled(isLast),
+    new ButtonBuilder()
+      .setCustomId("res_last")
+      .setLabel("▶▶\uFE0E")
+      .setStyle(ButtonStyle.Secondary)
+      .setDisabled(isLast),
+  );
+}
+
+function buildContainer(
+  activeTab: "overview" | "resources",
+  resources: ResourceItem[],
+  page = 0,
+  disabled = false,
+) {
+  const totalPages = Math.max(1, Math.ceil(resources.length / RESOURCES_PER_PAGE));
+  const safePage = Math.min(Math.max(0, page), totalPages - 1);
+
   const container = new ContainerBuilder()
     .setAccentColor(0xfbec5d)
     .addTextDisplayComponents(
       new TextDisplayBuilder().setContent(`[**GDGoC PLM Resources Hub**](${RESOURCES_HUB_URL})`),
-    )
-    .addTextDisplayComponents(new TextDisplayBuilder().setContent(content))
-    .addActionRowComponents(buildButtons(activeTab, disabled));
+    );
+
+  if (activeTab === "overview") {
+    container.addTextDisplayComponents(new TextDisplayBuilder().setContent(OVERVIEW));
+  } else if (resources.length === 0) {
+    container.addTextDisplayComponents(
+      new TextDisplayBuilder().setContent("*No resources have been submitted yet.*"),
+    );
+  } else {
+    const start = safePage * RESOURCES_PER_PAGE;
+    const pageItems = resources.slice(start, start + RESOURCES_PER_PAGE);
+
+    for (const [idx, resource] of pageItems.entries()) {
+      const text = new TextDisplayBuilder().setContent(formatSingleResource(resource, start + idx));
+
+      if (resource.coverUrl) {
+        container.addSectionComponents(
+          new SectionBuilder()
+            .addTextDisplayComponents(text)
+            .setThumbnailAccessory(new ThumbnailBuilder({ media: { url: resource.coverUrl } })),
+        );
+      } else {
+        container.addTextDisplayComponents(text);
+      }
+    }
+
+    if (totalPages > 1) {
+      container.addActionRowComponents(buildPaginationRow(safePage, totalPages, disabled));
+    }
+  }
+
+  container.addActionRowComponents(buildButtons(activeTab, disabled));
 
   return container;
 }
@@ -529,13 +612,14 @@ const command: ChatCommand = {
 
     try {
       const resources = await fetchResources(botClient.notion);
-      const resourcesText = formatResources(resources);
+      const totalPages = Math.max(1, Math.ceil(resources.length / RESOURCES_PER_PAGE));
 
       let currentTab: "overview" | "resources" = "resources";
+      let currentPage = 0;
 
       const response = await interaction.editReply({
         flags: MessageFlags.IsComponentsV2,
-        components: [buildContainer(currentTab, resourcesText)],
+        components: [buildContainer(currentTab, resources, currentPage)],
       });
 
       const collector = response.createMessageComponentCollector({
@@ -553,8 +637,22 @@ const command: ChatCommand = {
 
         if (i.customId === "tab_resources" || i.customId === "tab_overview") {
           currentTab = i.customId === "tab_resources" ? "resources" : "overview";
-          const content = currentTab === "resources" ? resourcesText : OVERVIEW;
-          const updated = buildContainer(currentTab, content);
+          const updated = buildContainer(currentTab, resources, currentPage);
+          return await i.update({ components: [updated] });
+        }
+
+        if (
+          i.customId === "res_first" ||
+          i.customId === "res_prev" ||
+          i.customId === "res_next" ||
+          i.customId === "res_last"
+        ) {
+          if (i.customId === "res_first") currentPage = 0;
+          else if (i.customId === "res_prev") currentPage = Math.max(0, currentPage - 1);
+          else if (i.customId === "res_next") currentPage = Math.min(totalPages - 1, currentPage + 1);
+          else currentPage = totalPages - 1;
+
+          const updated = buildContainer(currentTab, resources, currentPage);
           return await i.update({ components: [updated] });
         }
 
@@ -567,8 +665,7 @@ const command: ChatCommand = {
 
       collector.on("end", async () => {
         try {
-          const finalContent = currentTab === "resources" ? resourcesText : OVERVIEW;
-          const disabledContainer = buildContainer(currentTab, finalContent, true);
+          const disabledContainer = buildContainer(currentTab, resources, currentPage, true);
           await interaction.editReply({ components: [disabledContainer] });
         } catch {}
       });
