@@ -139,7 +139,7 @@ function formatEvents(events: NotionEvent[], hasMore: boolean): string {
 
 function buildContainer(body: string): ContainerBuilder {
   return new ContainerBuilder()
-    .setAccentColor(0x2f3438)
+    .setAccentColor(0xfbec5d)
     .addTextDisplayComponents(
       new TextDisplayBuilder().setContent("## Upcoming Events (Next 7 Days)"),
     )
