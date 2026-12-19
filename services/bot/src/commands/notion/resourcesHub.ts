@@ -30,37 +30,37 @@ const RESOURCES_HUB_ID = "3b6c5d8d-20d0-8044-9ced-dd3848ba51e4";
 const OVERVIEW = `This is our official, living knowledge base built **by the community, for the community**.
 
 💼 **Career & Opportunity**
-  \`Internship prep, portfolio tips, and tech resume guidance.\`
+\`Internship prep, portfolio tips, and tech resume guidance.\`
 
 🚀 **Cheat Sheets**
-  \`Quick-reference, single-page condensations meant to be glanced at.\`
+\`Quick-reference, single-page condensations meant to be glanced at.\`
 
 🗃️ **Curated External Resource Lists**
-  \`Collections of genuinely useful outside links and playlists.\`
+\`Collections of genuinely useful outside links and playlists.\`
 
 📃 **Documentation & Language Knowledge**
-  \`Syntax guides, common patterns, and best practices.\`
+\`Syntax guides, common patterns, and best practices.\`
 
 📒 **Past Subjects/Session Notes**
-  \`Recaps from Study Jams, workshops, or academic classes.\`
+\`Recaps from Study Jams, workshops, or academic classes.\`
 
 🛠️ **Platforms & Tools**
-  \`Practical guides for the platforms our tracks actually use.\`
+\`Practical guides for the platforms our tracks actually use.\`
 
 🗂️ **Project Documentation & PAR Archives**
-  \`Documentation and reports from completed projects.\`
+\`Documentation and reports from completed projects.\`
 
 ▶️ **Recorded Walkthroughs/Screen Recordings** 
-  \`Short screen recordings for processes that are easier to show than explain in text.\`
+\`Short recordings for processes that are easier to show than explain in text.\`
 
 📝 **Reviewers**
-  \`Structured study materials to learn or refresh a specific tool or skill.\`
+\`Structured study materials to learn or refresh a specific tool or skill.\`
 
 🧭 **Tutorials & Guides**
-  \`Step-by-step walkthroughs for building something from start to finish.\`
+\`Step-by-step walkthroughs for building something from start to finish.\`
 
 📋 **Templates**
-  \`Reusable starting points for common deliverables.\``;
+\`Reusable starting points for common deliverables.\``;
 
 const CATEGORY_OPTIONS = [
   { label: "Reviewers", value: "Reviewers", emoji: "📝" },
@@ -324,7 +324,7 @@ function buildContainer(
   const container = new ContainerBuilder()
     .setAccentColor(0xfbec5d)
     .addTextDisplayComponents(
-      new TextDisplayBuilder().setContent(`[**GDGoC PLM Resources Hub**](${RESOURCES_HUB_URL})`),
+      new TextDisplayBuilder().setContent(`[**Resources Hub**](${RESOURCES_HUB_URL})`),
     );
 
   if (activeTab === "overview") {

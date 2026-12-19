@@ -174,9 +174,9 @@ function formatQuickLinksContent(items: QuickLinkItem[]): string {
 
 function buildQuickLinksContainer(content: string): ContainerBuilder {
   return new ContainerBuilder()
-    .setAccentColor(0x2f3438)
+    .setAccentColor(0xfbec5d)
     .addTextDisplayComponents(
-      new TextDisplayBuilder().setContent(`[**GDGoC PLM Quick Links**](${QUICK_LINKS_PAGE_URL})`),
+      new TextDisplayBuilder().setContent(`[**Quick Links**](${QUICK_LINKS_PAGE_URL})`),
     )
     .addTextDisplayComponents(new TextDisplayBuilder().setContent(content));
 }
