@@ -649,7 +649,8 @@ const command: ChatCommand = {
         ) {
           if (i.customId === "res_first") currentPage = 0;
           else if (i.customId === "res_prev") currentPage = Math.max(0, currentPage - 1);
-          else if (i.customId === "res_next") currentPage = Math.min(totalPages - 1, currentPage + 1);
+          else if (i.customId === "res_next")
+            currentPage = Math.min(totalPages - 1, currentPage + 1);
           else currentPage = totalPages - 1;
 
           const updated = buildContainer(currentTab, resources, currentPage);
