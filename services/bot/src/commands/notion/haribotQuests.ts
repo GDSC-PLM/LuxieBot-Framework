@@ -631,7 +631,7 @@ function buildQuestBoardContainer(
       const exp = quest.expiresAt ? ` | Expires ${formatExpiration(quest.expiresAt, today)}` : "";
       return [
         `**${num}.** **[${quest.title}](${quest.url})**`,
-        `-# Guild: \`${quest.guild}\` | Difficulty: \`${quest.difficulty}\` | Reward: \`${formatReward(quest)}${exp}\``,
+        `-# 🛡️ \`${quest.guild}\` | Difficulty: \`${quest.difficulty}\` | Reward: \`${formatReward(quest)}${exp}\` | Expires: \`${formatExpiration(quest.expiresAt, today)}\``,
       ].join("\n");
     })
     .join("\n\n");
