@@ -339,10 +339,15 @@ function formatBoardExpiration(expiresAt: string | null, today: string): string 
 
 function formatReward(quest: HaribotQuest): string {
   const parts: string[] = [];
-  if (quest.xp !== null) parts.push(`${quest.xp.toLocaleString()} XP`);
-  if (quest.gold !== null) parts.push(`${quest.gold.toLocaleString()} Gold`);
-  if (parts.length > 0) return parts.join(" + ");
-  return quest.rewardText || "See Notion";
+
+  if (quest.xp !== null) {
+    parts.push(`🔋 ${quest.xp.toLocaleString()} XP`);
+  }
+  if (quest.gold !== null) {
+    parts.push(`💰 ${quest.gold.toLocaleString()} Gold`);
+  }
+
+  return parts.length > 0 ? parts.join(" + ") : quest.rewardText || "See Notion";
 }
 
 function formatExpiration(expiresAt: string | null, today: string): string {
@@ -589,7 +594,7 @@ function buildQuestDetailContainer(
   const metaLines = [
     formatDifficulty(quest.difficulty),
     `🛡️ ${quest.guild}`,
-    `💰 ${formatReward(quest)}`,
+    `${formatReward(quest)}`,
     `⏳ ${formatExpiration(quest.expiresAt, today)}`,
   ].join("\n");
 
@@ -666,7 +671,7 @@ function buildQuestBoardContainer(
       const guilds = formatBoardGuilds(quest.guild);
       const exp = formatBoardExpiration(quest.expiresAt, today);
 
-      return [titleLine, `-# 🛡️ ${guilds}`, `-# 💰 **${formatReward(quest)}**`, `-# ${exp}`].join(
+      return [titleLine, `-# 🛡️ ${guilds}`, `-# **${formatReward(quest)}**`, `-# ${exp}`].join(
         "\n",
       );
     })
