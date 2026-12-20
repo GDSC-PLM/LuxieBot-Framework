@@ -670,14 +670,7 @@ function buildQuestBoardContainer(
       const metaParts = [`💰 **${formatReward(quest)}**`];
       if (exp) metaParts.push(exp);
 
-      const lines = [titleLine];
-      if (guilds.length <= 30) {
-        lines.push(`-# ${[`🛡️ ${guilds}`, ...metaParts].join(" | ")}`);
-      } else {
-        lines.push(`-# 🛡️ ${guilds}`);
-        lines.push(`-# ${metaParts.join(" | ")}`);
-      }
-      return lines.join("\n");
+      return [titleLine, `-#   🛡️ ${guilds}`, `-# ${metaParts.join(" | ")}`].join("\n");
     })
     .join("\n\n");
 
