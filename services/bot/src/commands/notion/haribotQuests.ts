@@ -308,7 +308,6 @@ function getDifficultyEmoji(difficulty: string): string | undefined {
   const normalized = difficulty.trim().toLowerCase();
   const emojiMap: Record<string, string> = {
     easy: "🟢",
-    medium: "🟡",
     mid: "🟡",
     hard: "🔴",
   };
@@ -317,7 +316,7 @@ function getDifficultyEmoji(difficulty: string): string | undefined {
 
 function formatDifficulty(difficulty: string): string {
   const emoji = getDifficultyEmoji(difficulty);
-  return emoji ? `${emoji} \`${difficulty}\`` : `\`${difficulty}\``;
+  return `${emoji} ${difficulty}`;
 }
 
 function formatBoardGuilds(guild: string): string {
@@ -588,10 +587,10 @@ function buildQuestDetailContainer(
 ): ContainerBuilder {
   const today = manilaDate();
   const metaLines = [
-    `🛡️ \`${quest.guild}\``,
     formatDifficulty(quest.difficulty),
-    `💰 \`${formatReward(quest)}\``,
-    `⏳ \`${formatExpiration(quest.expiresAt, today)}\``,
+    `🛡️ ${quest.guild}`,
+    `💰 ${formatReward(quest)}`,
+    `⏳ ${formatExpiration(quest.expiresAt, today)}`,
   ].join("\n");
 
   const buttons: ButtonBuilder[] = [
@@ -661,9 +660,8 @@ function buildQuestBoardContainer(
 
   const listBody = slice
     .map((quest, index) => {
-      const num = safePage * PAGE_SIZE + index + 1;
       const diffEmoji = getDifficultyEmoji(quest.difficulty);
-      const titleLine = `**${num}.** ${diffEmoji ? `${diffEmoji} ` : ""}**[${quest.title}](${quest.url})**`;
+      const titleLine = `${diffEmoji ? `${diffEmoji} ` : ""}**[${quest.title}](${quest.url})**`;
 
       const guilds = formatBoardGuilds(quest.guild);
       const exp = formatBoardExpiration(quest.expiresAt, today);
@@ -682,10 +680,7 @@ function buildQuestBoardContainer(
     .setDisabled(disabled)
     .addOptions(
       slice.map((quest) =>
-        new StringSelectMenuOptionBuilder()
-          .setLabel(truncate(quest.title, 100))
-          .setDescription(truncate(`${quest.difficulty} | ${formatReward(quest)}`, 100))
-          .setValue(quest.id),
+        new StringSelectMenuOptionBuilder().setLabel(truncate(quest.title, 100)).setValue(quest.id),
       ),
     );
 
