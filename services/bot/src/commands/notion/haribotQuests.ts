@@ -304,7 +304,7 @@ function parseQuestPage(page: PageObjectResponse): HaribotQuest {
   };
 }
 
-function formatDifficulty(difficulty: string): string {
+function getDifficultyEmoji(difficulty: string): string | undefined {
   const normalized = difficulty.trim().toLowerCase();
   const emojiMap: Record<string, string> = {
     easy: "🟢",
@@ -312,8 +312,30 @@ function formatDifficulty(difficulty: string): string {
     mid: "🟡",
     hard: "🔴",
   };
-  const emoji = emojiMap[normalized];
+  return emojiMap[normalized];
+}
+
+function formatDifficulty(difficulty: string): string {
+  const emoji = getDifficultyEmoji(difficulty);
   return emoji ? `${emoji} \`${difficulty}\`` : `\`${difficulty}\``;
+}
+
+function formatBoardGuilds(guild: string): string {
+  const guilds = guild
+    .split(",")
+    .map((g) => g.trim())
+    .filter(Boolean);
+  if (guilds.length <= 1) return guild;
+  return guilds.map((g) => g.replace(/\s+Guild$/i, "")).join(", ");
+}
+
+function formatBoardExpiration(expiresAt: string | null, today: string): string | null {
+  if (!expiresAt) return null;
+  const diff = daysBetween(today, expiresAt);
+  if (diff === 0) return "⏰ Expires today";
+  if (diff === 1) return "⏰ Expires tomorrow";
+  if (diff <= 3) return `⏳ ${diff}d left`;
+  return `⏳ ${expiresAt}`;
 }
 
 function formatReward(quest: HaribotQuest): string {
@@ -640,11 +662,22 @@ function buildQuestBoardContainer(
   const listBody = slice
     .map((quest, index) => {
       const num = safePage * PAGE_SIZE + index + 1;
-      const exp = quest.expiresAt ? ` | Expires ${formatExpiration(quest.expiresAt, today)}` : "";
-      return [
-        `**${num}.** **[${quest.title}](${quest.url})**`,
-        `-# 🛡️ \`${quest.guild}\` | ${formatDifficulty(quest.difficulty)} | 💰 \`${formatReward(quest)}${exp}\` | ⏳ \`${formatExpiration(quest.expiresAt, today)}\``,
-      ].join("\n");
+      const diffEmoji = getDifficultyEmoji(quest.difficulty);
+      const titleLine = `**${num}.** ${diffEmoji ? `${diffEmoji} ` : ""}**[${quest.title}](${quest.url})**`;
+
+      const guilds = formatBoardGuilds(quest.guild);
+      const exp = formatBoardExpiration(quest.expiresAt, today);
+      const metaParts = [`💰 **${formatReward(quest)}**`];
+      if (exp) metaParts.push(exp);
+
+      const lines = [titleLine];
+      if (guilds.length <= 30) {
+        lines.push(`-# ${[`🛡️ ${guilds}`, ...metaParts].join(" | ")}`);
+      } else {
+        lines.push(`-# 🛡️ ${guilds}`);
+        lines.push(`-# ${metaParts.join(" | ")}`);
+      }
+      return lines.join("\n");
     })
     .join("\n\n");
 
