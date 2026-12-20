@@ -329,8 +329,8 @@ function formatBoardGuilds(guild: string): string {
   return guilds.map((g) => g.replace(/\s+Guild$/i, "")).join(", ");
 }
 
-function formatBoardExpiration(expiresAt: string | null, today: string): string | null {
-  if (!expiresAt) return null;
+function formatBoardExpiration(expiresAt: string | null, today: string): string {
+  if (!expiresAt) return "⏳ No expiration";
   const diff = daysBetween(today, expiresAt);
   if (diff === 0) return "⏰ Expires today";
   if (diff === 1) return "⏰ Expires tomorrow";
@@ -667,10 +667,10 @@ function buildQuestBoardContainer(
 
       const guilds = formatBoardGuilds(quest.guild);
       const exp = formatBoardExpiration(quest.expiresAt, today);
-      const metaParts = [`💰 **${formatReward(quest)}**`];
-      if (exp) metaParts.push(exp);
 
-      return [titleLine, `-#   🛡️ ${guilds}`, `-# ${metaParts.join(" | ")}`].join("\n");
+      return [titleLine, `-# 🛡️ ${guilds}`, `-# 💰 **${formatReward(quest)}**`, `-# ${exp}`].join(
+        "\n",
+      );
     })
     .join("\n\n");
 
