@@ -304,6 +304,18 @@ function parseQuestPage(page: PageObjectResponse): HaribotQuest {
   };
 }
 
+function formatDifficulty(difficulty: string): string {
+  const normalized = difficulty.trim().toLowerCase();
+  const emojiMap: Record<string, string> = {
+    easy: "🟢",
+    medium: "🟡",
+    mid: "🟡",
+    hard: "🔴",
+  };
+  const emoji = emojiMap[normalized];
+  return emoji ? `${emoji} \`${difficulty}\`` : `\`${difficulty}\``;
+}
+
 function formatReward(quest: HaribotQuest): string {
   const parts: string[] = [];
   if (quest.xp !== null) parts.push(`${quest.xp.toLocaleString()} XP`);
@@ -554,10 +566,10 @@ function buildQuestDetailContainer(
 ): ContainerBuilder {
   const today = manilaDate();
   const metaLines = [
-    `Guild: \`${quest.guild}\``,
-    `Difficulty: \`${quest.difficulty}\``,
-    `Reward: \`${formatReward(quest)}\``,
-    `Expires: \`${formatExpiration(quest.expiresAt, today)}\``,
+    `🛡️ \`${quest.guild}\``,
+    formatDifficulty(quest.difficulty),
+    `💰 \`${formatReward(quest)}\``,
+    `⏳ \`${formatExpiration(quest.expiresAt, today)}\``,
   ].join("\n");
 
   const buttons: ButtonBuilder[] = [
@@ -631,7 +643,7 @@ function buildQuestBoardContainer(
       const exp = quest.expiresAt ? ` | Expires ${formatExpiration(quest.expiresAt, today)}` : "";
       return [
         `**${num}.** **[${quest.title}](${quest.url})**`,
-        `-# 🛡️ \`${quest.guild}\` | Difficulty: \`${quest.difficulty}\` | Reward: \`${formatReward(quest)}${exp}\` | Expires: \`${formatExpiration(quest.expiresAt, today)}\``,
+        `-# 🛡️ \`${quest.guild}\` | ${formatDifficulty(quest.difficulty)} | 💰 \`${formatReward(quest)}${exp}\` | ⏳ \`${formatExpiration(quest.expiresAt, today)}\``,
       ].join("\n");
     })
     .join("\n\n");
