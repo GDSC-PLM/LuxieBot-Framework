@@ -3,14 +3,20 @@ import {
   ButtonBuilder,
   ButtonStyle,
   ChannelType,
+  ComponentType,
   ContainerBuilder,
+  LabelBuilder,
   MessageFlags,
+  ModalBuilder,
   PermissionFlagsBits,
   SeparatorBuilder,
   SlashCommandBuilder,
   StringSelectMenuBuilder,
   StringSelectMenuOptionBuilder,
   TextDisplayBuilder,
+  TextInputBuilder,
+  TextInputStyle,
+  type ButtonInteraction,
   type ChatInputCommandInteraction,
   type SendableChannels,
 } from "discord.js";
@@ -23,6 +29,10 @@ const HARIBOT_QUESTS_URL = "https://app.notion.com/p/27bc5d8d20d0806da65fd901b24
 const HARIBOT_QUESTS_DATA_SOURCE_ID = "27bc5d8d-20d0-808a-8c85-000b7c543c81";
 const HARIBOT_PROFILES_URL = "https://app.notion.com/p/27bc5d8d20d080239921fb9805c3fe88";
 const HARIBOT_PROFILES_DATA_SOURCE_ID = "27bc5d8d-20d0-8005-bf88-000b02430521";
+const DAILY_CHECKIN_URL = "https://app.notion.com/p/390c5d8d20d08010941bee8d607a8908";
+const DAILY_CHECKIN_DATA_SOURCE_ID = "390c5d8d-20d0-80d6-b389-000bfdab88e1";
+const PROFILE_DAILY_CHECKIN_PROPERTY = "Daily Check in\u00a0";
+const DAILY_CHECKIN_XP = 10;
 
 const ACCENT_COLOR = 0xfbec5d;
 const REMINDER_COLOR = 0xfbbc04;
@@ -1074,9 +1084,484 @@ async function handleLeaderboardSubcommand(
   });
 }
 
+interface DailyCheckinEntry {
+  id: string;
+  date: string;
+  checkedInUserIds: string[];
+  url: string;
+}
+
+function isTimeoutError(err: unknown): boolean {
+  return (
+    typeof err === "object" &&
+    err !== null &&
+    "code" in err &&
+    err.code === "InteractionCollectorError"
+  );
+}
+
+function parseDailyCheckinPage(page: PageObjectResponse): DailyCheckinEntry | null {
+  const dateProp = page.properties.Date;
+  const date = dateProp?.type === "date" ? dateProp.date?.start : undefined;
+  if (!date) return null;
+
+  const checkedInProp = page.properties["Checked in"];
+  const checkedInUserIds =
+    checkedInProp?.type === "people" ? checkedInProp.people.map((person) => person.id) : [];
+
+  return {
+    id: page.id,
+    date,
+    checkedInUserIds,
+    url: page.url,
+  };
+}
+
+async function fetchTodayCheckin(
+  notion: NotionClient,
+  today: string,
+): Promise<DailyCheckinEntry | null> {
+  const data = await notion.dataSources.query({
+    data_source_id: DAILY_CHECKIN_DATA_SOURCE_ID,
+    page_size: 10,
+    filter: {
+      property: "Date",
+      date: { equals: today },
+    },
+  });
+
+  for (const page of data.results) {
+    if (!isFullPage(page)) continue;
+    const entry = parseDailyCheckinPage(page);
+    if (entry) return entry;
+  }
+
+  return null;
+}
+
+async function findNotionUserByEmail(notion: NotionClient, email: string) {
+  const targetEmail = email.trim().toLowerCase();
+  let cursor: string | undefined;
+
+  do {
+    const response = await notion.users.list({
+      start_cursor: cursor,
+      page_size: 100,
+    });
+
+    const user = response.results.find(
+      (u) => u.type === "person" && u.person.email?.toLowerCase() === targetEmail,
+    );
+
+    if (user) return user;
+
+    cursor = response.has_more ? (response.next_cursor ?? undefined) : undefined;
+  } while (cursor);
+
+  return null;
+}
+
+async function findProfileByNotionUserId(
+  notion: NotionClient,
+  notionUserId: string,
+): Promise<PageObjectResponse | null> {
+  const data = await notion.dataSources.query({
+    data_source_id: HARIBOT_PROFILES_DATA_SOURCE_ID,
+    page_size: 5,
+    filter: {
+      property: "Person",
+      people: { contains: notionUserId },
+    },
+  });
+
+  for (const page of data.results) {
+    if (isFullPage(page)) return page;
+  }
+
+  return null;
+}
+
+function getProfileNumberProperty(page: PageObjectResponse, name: string): number {
+  const prop = page.properties[name];
+  return prop?.type === "number" && typeof prop.number === "number" ? prop.number : 0;
+}
+
+function getProfileRelationIds(page: PageObjectResponse, name: string): string[] {
+  const prop = page.properties[name];
+  return prop?.type === "relation" ? prop.relation.map((item) => item.id) : [];
+}
+
+function getProfileDisplayName(page: PageObjectResponse, fallback: string): string {
+  const nameProp = page.properties.Name;
+  if (nameProp?.type === "rich_text") {
+    const text = nameProp.rich_text
+      .map((part) => part.plain_text)
+      .join("")
+      .trim();
+    if (text) return text;
+  }
+  return fallback;
+}
+
+function buildCheckinContainer(entry: DailyCheckinEntry, disabled = false): ContainerBuilder {
+  const count = entry.checkedInUserIds.length;
+  const label = count === 1 ? "1 player" : `${count} players`;
+
+  const container = new ContainerBuilder()
+    .setAccentColor(ACCENT_COLOR)
+    .addTextDisplayComponents(new TextDisplayBuilder().setContent("## Daily Check-in"))
+    .addSeparatorComponents(new SeparatorBuilder().setDivider(true))
+    .addTextDisplayComponents(
+      new TextDisplayBuilder().setContent(
+        [
+          `📅 **Date:** \`${entry.date}\``,
+          `🔋 **Reward:** **+${DAILY_CHECKIN_XP} XP**`,
+          `👥 **Checked in today:** ${label}`,
+          "",
+          `Claim your daily check-in below using your Notion email, or open [Daily Check-in in Notion](${entry.url}).`,
+        ].join("\n"),
+      ),
+    );
+
+  const row = new ActionRowBuilder<ButtonBuilder>().addComponents(
+    new ButtonBuilder()
+      .setCustomId(`quests:checkin:${entry.id}`)
+      .setLabel(`Check in (+${DAILY_CHECKIN_XP} XP)`)
+      .setStyle(ButtonStyle.Success)
+      .setDisabled(disabled),
+    new ButtonBuilder()
+      .setLabel("Open in Notion")
+      .setStyle(ButtonStyle.Link)
+      .setURL(DAILY_CHECKIN_URL),
+  );
+
+  container.addActionRowComponents(row);
+  return container;
+}
+
+function buildCheckinEmailModal(customId: string): ModalBuilder {
+  return new ModalBuilder()
+    .setCustomId(customId)
+    .setTitle("Haribot Daily Check-in")
+    .addLabelComponents(
+      new LabelBuilder()
+        .setLabel("Your Notion Email")
+        .setDescription("Used to match your Notion account and Haribot profile")
+        .setTextInputComponent(
+          new TextInputBuilder()
+            .setCustomId("checkin_email")
+            .setStyle(TextInputStyle.Short)
+            .setPlaceholder("name@example.com")
+            .setRequired(true),
+        ),
+    );
+}
+
+async function performDailyCheckin(
+  notion: NotionClient,
+  entryId: string,
+  email: string,
+): Promise<
+  | {
+      status: "ok";
+      profileName: string;
+      previousXp: number;
+      newXp: number;
+      totalCheckedIn: number;
+      url: string;
+    }
+  | { status: "already_checked_in"; profileName: string; url: string }
+  | { status: "user_not_found" }
+  | { status: "profile_not_found"; notionUserName: string }
+> {
+  const notionUser = await findNotionUserByEmail(notion, email);
+  if (!notionUser) {
+    return { status: "user_not_found" };
+  }
+
+  const profilePage = await findProfileByNotionUserId(notion, notionUser.id);
+  if (!profilePage) {
+    return {
+      status: "profile_not_found",
+      notionUserName: notionUser.name || email,
+    };
+  }
+
+  const profileName = getProfileDisplayName(profilePage, notionUser.name || email);
+
+  // Re-fetch both pages right before updating to minimize race conditions
+  const freshCheckinPage = await notion.pages.retrieve({ page_id: entryId });
+  if (!isFullPage(freshCheckinPage)) {
+    throw new Error("Could not retrieve the latest Daily Check-in entry from Notion.");
+  }
+
+  const freshProfilePage = await notion.pages.retrieve({
+    page_id: profilePage.id,
+  });
+  if (!isFullPage(freshProfilePage)) {
+    throw new Error("Could not retrieve your Haribot profile from Notion.");
+  }
+
+  const existingPeopleIds =
+    freshCheckinPage.properties["Checked in"]?.type === "people"
+      ? freshCheckinPage.properties["Checked in"].people.map((person) => person.id)
+      : [];
+  const existingRelationIds = getProfileRelationIds(
+    freshProfilePage,
+    PROFILE_DAILY_CHECKIN_PROPERTY,
+  );
+
+  if (existingPeopleIds.includes(notionUser.id) || existingRelationIds.includes(entryId)) {
+    return {
+      status: "already_checked_in",
+      profileName,
+      url: freshCheckinPage.url,
+    };
+  }
+
+  const mergedPeopleIds = Array.from(new Set([...existingPeopleIds, notionUser.id]));
+  const mergedRelationIds = Array.from(new Set([...existingRelationIds, entryId]));
+  const previousXp = getProfileNumberProperty(freshProfilePage, "Overall XP");
+  const newXp = previousXp + DAILY_CHECKIN_XP;
+
+  await notion.pages.update({
+    page_id: entryId,
+    properties: {
+      "Checked in": {
+        people: mergedPeopleIds.map((id) => ({ id })),
+      },
+    },
+  });
+
+  await notion.pages.update({
+    page_id: profilePage.id,
+    properties: {
+      [PROFILE_DAILY_CHECKIN_PROPERTY]: {
+        relation: mergedRelationIds.map((id) => ({ id })),
+      },
+      "Overall XP": {
+        number: newXp,
+      },
+      "Newly Obtained XP": {
+        number: DAILY_CHECKIN_XP,
+      },
+    },
+  });
+
+  cachedLeaderboard = null;
+
+  return {
+    status: "ok",
+    profileName,
+    previousXp,
+    newXp,
+    totalCheckedIn: mergedPeopleIds.length,
+    url: freshCheckinPage.url,
+  };
+}
+
+async function handleCheckinButton(
+  buttonInteraction: ButtonInteraction,
+  notion: NotionClient,
+  entryId: string,
+  onCheckedIn: (totalCheckedIn: number) => Promise<void>,
+) {
+  const modalId = `quests:checkin_modal:${buttonInteraction.id}`;
+  await buttonInteraction.showModal(buildCheckinEmailModal(modalId));
+
+  let modalSubmission;
+  try {
+    modalSubmission = await buttonInteraction.awaitModalSubmit({
+      filter: (sub) => sub.customId === modalId && sub.user.id === buttonInteraction.user.id,
+      time: 120_000,
+    });
+  } catch (err) {
+    if (isTimeoutError(err)) return;
+    throw err;
+  }
+
+  await modalSubmission.deferReply({ flags: MessageFlags.Ephemeral });
+
+  const email = modalSubmission.fields.getTextInputValue("checkin_email").trim();
+  if (!email) {
+    await modalSubmission.editReply({
+      flags: MessageFlags.IsComponentsV2,
+      components: [
+        buildErrorContainer("## Invalid Email", "Please enter your Notion email address."),
+      ],
+    });
+    return;
+  }
+
+  try {
+    const result = await performDailyCheckin(notion, entryId, email);
+
+    if (result.status === "user_not_found") {
+      await modalSubmission.editReply({
+        flags: MessageFlags.IsComponentsV2,
+        components: [
+          buildErrorContainer(
+            "## Notion User Not Found",
+            `No Notion account matched \`${email}\`. Please double-check the email you use in Notion.`,
+          ),
+        ],
+      });
+      return;
+    }
+
+    if (result.status === "profile_not_found") {
+      await modalSubmission.editReply({
+        flags: MessageFlags.IsComponentsV2,
+        components: [
+          buildErrorContainer(
+            "## Haribot Profile Not Found",
+            `Found **${result.notionUserName}** in Notion, but no matching row was found in [Haribot Quests Profiles](${HARIBOT_PROFILES_URL}).`,
+          ),
+        ],
+      });
+      return;
+    }
+
+    if (result.status === "already_checked_in") {
+      await modalSubmission.editReply({
+        flags: MessageFlags.IsComponentsV2,
+        components: [
+          new ContainerBuilder()
+            .setAccentColor(REMINDER_COLOR)
+            .addTextDisplayComponents(new TextDisplayBuilder().setContent("## Already Checked In"))
+            .addSeparatorComponents(new SeparatorBuilder().setDivider(true))
+            .addTextDisplayComponents(
+              new TextDisplayBuilder().setContent(
+                `**${result.profileName}** has already checked in today! Check back tomorrow (UTC+8) or view [today's entry in Notion](${result.url}).`,
+              ),
+            ),
+        ],
+        allowedMentions: { parse: [] },
+      });
+      return;
+    }
+
+    await modalSubmission.editReply({
+      flags: MessageFlags.IsComponentsV2,
+      components: [
+        new ContainerBuilder()
+          .setAccentColor(0x34a853)
+          .addTextDisplayComponents(
+            new TextDisplayBuilder().setContent("## Daily Check-in Complete!"),
+          )
+          .addSeparatorComponents(new SeparatorBuilder().setDivider(true))
+          .addTextDisplayComponents(
+            new TextDisplayBuilder().setContent(
+              [
+                `Welcome back, **${result.profileName}**!`,
+                `🔋 **XP Awarded:** +${DAILY_CHECKIN_XP} XP`,
+                `⭐ **Overall XP:** \`${result.previousXp}\` → \`${result.newXp}\``,
+                `👥 **Checked in today:** ${result.totalCheckedIn}`,
+              ].join("\n"),
+            ),
+          ),
+      ],
+      allowedMentions: { parse: [] },
+    });
+
+    await onCheckedIn(result.totalCheckedIn);
+  } catch (error) {
+    console.error("Failed to process /quests checkin:", error);
+    await modalSubmission.editReply({
+      flags: MessageFlags.IsComponentsV2,
+      components: [
+        buildErrorContainer(
+          "## Check-in Failed",
+          `\`\`\`${truncate(getErrorMessage(error), 1500)}\`\`\``,
+        ),
+      ],
+    });
+  }
+}
+
+async function handleCheckinSubcommand(
+  interaction: ChatInputCommandInteraction,
+  notion: NotionClient,
+) {
+  const today = manilaDate();
+  const entry = await fetchTodayCheckin(notion, today);
+
+  if (!entry) {
+    await interaction.editReply({
+      flags: MessageFlags.IsComponentsV2,
+      components: [
+        new ContainerBuilder()
+          .setAccentColor(REMINDER_COLOR)
+          .addTextDisplayComponents(
+            new TextDisplayBuilder().setContent("## No Daily Check-in Open"),
+          )
+          .addSeparatorComponents(new SeparatorBuilder().setDivider(true))
+          .addTextDisplayComponents(
+            new TextDisplayBuilder().setContent(
+              `No check-in entry exists for \`${today}\` (UTC+8) yet. Once Notion creates today's row, run \`/quests checkin\` again or open [Daily Check-in](${DAILY_CHECKIN_URL}).`,
+            ),
+          ),
+      ],
+      allowedMentions: { parse: [] },
+    });
+    return;
+  }
+
+  let currentEntry = entry;
+  const reply = await interaction.editReply({
+    flags: MessageFlags.IsComponentsV2,
+    components: [buildCheckinContainer(currentEntry)],
+    allowedMentions: { parse: [] },
+  });
+
+  const collector = reply.createMessageComponentCollector({
+    componentType: ComponentType.Button,
+    time: COLLECTOR_TIMEOUT_MS,
+  });
+
+  collector.on("collect", async (buttonInteraction) => {
+    if (buttonInteraction.customId !== `quests:checkin:${currentEntry.id}`) return;
+
+    await handleCheckinButton(
+      buttonInteraction,
+      notion,
+      currentEntry.id,
+      async (totalCheckedIn) => {
+        try {
+          const refreshed = await fetchTodayCheckin(notion, today);
+          if (refreshed) {
+            currentEntry = refreshed;
+          } else {
+            currentEntry = {
+              ...currentEntry,
+              checkedInUserIds: Array.from(
+                { length: totalCheckedIn },
+                (_, idx) => currentEntry.checkedInUserIds[idx] ?? `user-${idx}`,
+              ),
+            };
+          }
+          await interaction.editReply({
+            components: [buildCheckinContainer(currentEntry)],
+            allowedMentions: { parse: [] },
+          });
+        } catch {}
+      },
+    );
+  });
+
+  collector.on("end", async () => {
+    try {
+      await interaction.editReply({
+        components: [buildCheckinContainer(currentEntry, true)],
+        allowedMentions: { parse: [] },
+      });
+    } catch {}
+  });
+}
+
 const command: ChatCommand = {
   tag: "notion",
-  usage: "/quests [board|details|reminders|leaderboard]",
+  usage: "/quests [board|details|reminders|leaderboard|checkin]",
   data: new SlashCommandBuilder()
     .setName("quests")
     .setDescription(
@@ -1158,7 +1643,7 @@ const command: ChatCommand = {
         .addStringOption((opt) =>
           opt
             .setName("sort")
-            .setDescription("Stat to rank adventurers by (default: Overall XP)")
+            .setDescription("Stat to rank players by (default: Overall XP)")
             .setRequired(false)
             .addChoices(
               { name: "Overall XP", value: "xp" },
@@ -1166,6 +1651,9 @@ const command: ChatCommand = {
               { name: "Mana", value: "mana" },
             ),
         ),
+    )
+    .addSubcommand((sub) =>
+      sub.setName("checkin").setDescription("View today's Haribot Daily Check-in and claim +10 XP"),
     ),
 
   async autocomplete(interaction) {
@@ -1234,7 +1722,8 @@ const command: ChatCommand = {
     const subcommand = interaction.options.getSubcommand();
     await interaction.deferReply({
       flags: subcommand === "reminders" ? MessageFlags.Ephemeral : undefined,
-      withResponse: subcommand === "board" || subcommand === "leaderboard",
+      withResponse:
+        subcommand === "board" || subcommand === "leaderboard" || subcommand === "checkin",
     });
 
     const botClient = interaction.client as LuxieBotClient;
@@ -1259,6 +1748,9 @@ const command: ChatCommand = {
       }
       if (subcommand === "leaderboard") {
         return await handleLeaderboardSubcommand(interaction, botClient.notion);
+      }
+      if (subcommand === "checkin") {
+        return await handleCheckinSubcommand(interaction, botClient.notion);
       }
     } catch (error) {
       console.error("Failed to run /quests:", error);
