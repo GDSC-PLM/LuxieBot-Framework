@@ -420,8 +420,7 @@ function parseProfilePage(page: PageObjectResponse): HaribotProfile {
   const name =
     extractText(findProperty(props, ["Name"])) ||
     extractPersonName(personProp) ||
-    extractPersonName(respondentProp) ||
-    "Unnamed Adventurer";
+    extractPersonName(respondentProp);
 
   const notionUserIds = Array.from(
     new Set([...extractPeopleIds(personProp), ...extractPeopleIds(respondentProp)]),
@@ -982,10 +981,10 @@ function buildLeaderboardContainer(
   const listBody = slice
     .map((profile, index) => {
       const position = safePage * LEADERBOARD_PAGE_SIZE + index + 1;
-      const guildTag = profile.guilds.length > 0 ? ` | \`${profile.guilds.join(", ")}\`` : "";
+      const guildTag = ` | ${profile.guilds.join(", ")}`;
       return [
         `${formatPlacement(position)} **[${profile.name}](${profile.url})**${guildTag}`,
-        `**${profile.xp.toLocaleString()} XP** | 🪙 ${profile.gold.toLocaleString()} Gold | 🔮 ${profile.mana.toLocaleString()} Mana`,
+        `-# ** 🔋 ${profile.xp.toLocaleString()} XP** | 🪙 ${profile.gold.toLocaleString()} Gold | 🔮 ${profile.mana.toLocaleString()} Mana`,
       ].join("\n");
     })
     .join("\n\n");
