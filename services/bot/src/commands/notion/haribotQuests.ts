@@ -5,17 +5,13 @@ import {
   ChannelType,
   ComponentType,
   ContainerBuilder,
-  LabelBuilder,
   MessageFlags,
-  ModalBuilder,
   PermissionFlagsBits,
   SeparatorBuilder,
   SlashCommandBuilder,
   StringSelectMenuBuilder,
   StringSelectMenuOptionBuilder,
   TextDisplayBuilder,
-  TextInputBuilder,
-  TextInputStyle,
   type ButtonInteraction,
   type ChatInputCommandInteraction,
   type SendableChannels,
@@ -1091,15 +1087,6 @@ interface DailyCheckinEntry {
   url: string;
 }
 
-function isTimeoutError(err: unknown): boolean {
-  return (
-    typeof err === "object" &&
-    err !== null &&
-    "code" in err &&
-    err.code === "InteractionCollectorError"
-  );
-}
-
 function parseDailyCheckinPage(page: PageObjectResponse): DailyCheckinEntry | null {
   const dateProp = page.properties.Date;
   const date = dateProp?.type === "date" ? dateProp.date?.start : undefined;
@@ -1139,25 +1126,8 @@ async function fetchTodayCheckin(
   return null;
 }
 
-async function findNotionUserByEmail(notion: NotionClient, email: string) {
-  const targetEmail = email.trim().toLowerCase();
-  let cursor: string | undefined;
-
-  do {
-    const response = await notion.users.list({
-      start_cursor: cursor,
-      page_size: 100,
-    });
-
-    const user = response.results.find(
-      (u) => u.type === "person" && u.person.email?.toLowerCase() === targetEmail,
-    );
-
-    if (user) return user;
-
-    cursor = response.has_more ? (response.next_cursor ?? undefined) : undefined;
-  } while (cursor);
-
+async function getLinkedNotionUserId(_discordUserId: string): Promise<string | null> {
+  // Resolved by the separate Discord-to-Notion link command once implemented.
   return null;
 }
 
@@ -1218,7 +1188,7 @@ function buildCheckinContainer(entry: DailyCheckinEntry, disabled = false): Cont
           `🔋 **Reward:** **+${DAILY_CHECKIN_XP} XP**`,
           `👥 **Checked in today:** ${label}`,
           "",
-          `Claim your daily check-in below using your Notion email, or open [Daily Check-in in Notion](${entry.url}).`,
+          `Claim your daily check-in below using your linked Notion account, or open [Daily Check-in in Notion](${entry.url}).`,
         ].join("\n"),
       ),
     );
@@ -1239,28 +1209,11 @@ function buildCheckinContainer(entry: DailyCheckinEntry, disabled = false): Cont
   return container;
 }
 
-function buildCheckinEmailModal(customId: string): ModalBuilder {
-  return new ModalBuilder()
-    .setCustomId(customId)
-    .setTitle("Haribot Daily Check-in")
-    .addLabelComponents(
-      new LabelBuilder()
-        .setLabel("Your Notion Email")
-        .setDescription("Used to match your Notion account and Haribot profile")
-        .setTextInputComponent(
-          new TextInputBuilder()
-            .setCustomId("checkin_email")
-            .setStyle(TextInputStyle.Short)
-            .setPlaceholder("name@example.com")
-            .setRequired(true),
-        ),
-    );
-}
-
 async function performDailyCheckin(
   notion: NotionClient,
   entryId: string,
-  email: string,
+  notionUserId: string,
+  fallbackName: string,
 ): Promise<
   | {
       status: "ok";
@@ -1271,23 +1224,14 @@ async function performDailyCheckin(
       url: string;
     }
   | { status: "already_checked_in"; profileName: string; url: string }
-  | { status: "user_not_found" }
-  | { status: "profile_not_found"; notionUserName: string }
+  | { status: "profile_not_found" }
 > {
-  const notionUser = await findNotionUserByEmail(notion, email);
-  if (!notionUser) {
-    return { status: "user_not_found" };
-  }
-
-  const profilePage = await findProfileByNotionUserId(notion, notionUser.id);
+  const profilePage = await findProfileByNotionUserId(notion, notionUserId);
   if (!profilePage) {
-    return {
-      status: "profile_not_found",
-      notionUserName: notionUser.name || email,
-    };
+    return { status: "profile_not_found" };
   }
 
-  const profileName = getProfileDisplayName(profilePage, notionUser.name || email);
+  const profileName = getProfileDisplayName(profilePage, fallbackName);
 
   // Re-fetch both pages right before updating to minimize race conditions
   const freshCheckinPage = await notion.pages.retrieve({ page_id: entryId });
@@ -1311,7 +1255,7 @@ async function performDailyCheckin(
     PROFILE_DAILY_CHECKIN_PROPERTY,
   );
 
-  if (existingPeopleIds.includes(notionUser.id) || existingRelationIds.includes(entryId)) {
+  if (existingPeopleIds.includes(notionUserId) || existingRelationIds.includes(entryId)) {
     return {
       status: "already_checked_in",
       profileName,
@@ -1319,7 +1263,7 @@ async function performDailyCheckin(
     };
   }
 
-  const mergedPeopleIds = Array.from(new Set([...existingPeopleIds, notionUser.id]));
+  const mergedPeopleIds = Array.from(new Set([...existingPeopleIds, notionUserId]));
   const mergedRelationIds = Array.from(new Set([...existingRelationIds, entryId]));
   const previousXp = getProfileNumberProperty(freshProfilePage, "Overall XP");
   const newXp = previousXp + DAILY_CHECKIN_XP;
@@ -1366,56 +1310,37 @@ async function handleCheckinButton(
   entryId: string,
   onCheckedIn: (totalCheckedIn: number) => Promise<void>,
 ) {
-  const modalId = `quests:checkin_modal:${buttonInteraction.id}`;
-  await buttonInteraction.showModal(buildCheckinEmailModal(modalId));
+  await buttonInteraction.deferReply({ flags: MessageFlags.Ephemeral });
 
-  let modalSubmission;
-  try {
-    modalSubmission = await buttonInteraction.awaitModalSubmit({
-      filter: (sub) => sub.customId === modalId && sub.user.id === buttonInteraction.user.id,
-      time: 120_000,
-    });
-  } catch (err) {
-    if (isTimeoutError(err)) return;
-    throw err;
-  }
-
-  await modalSubmission.deferReply({ flags: MessageFlags.Ephemeral });
-
-  const email = modalSubmission.fields.getTextInputValue("checkin_email").trim();
-  if (!email) {
-    await modalSubmission.editReply({
+  const notionUserId = await getLinkedNotionUserId(buttonInteraction.user.id);
+  if (!notionUserId) {
+    await buttonInteraction.editReply({
       flags: MessageFlags.IsComponentsV2,
       components: [
-        buildErrorContainer("## Invalid Email", "Please enter your Notion email address."),
+        buildErrorContainer(
+          "## Notion Account Not Linked",
+          "Your Discord account isn't linked to a Notion account yet.",
+        ),
       ],
     });
     return;
   }
 
   try {
-    const result = await performDailyCheckin(notion, entryId, email);
-
-    if (result.status === "user_not_found") {
-      await modalSubmission.editReply({
-        flags: MessageFlags.IsComponentsV2,
-        components: [
-          buildErrorContainer(
-            "## Notion User Not Found",
-            `No Notion account matched \`${email}\`. Please double-check the email you use in Notion.`,
-          ),
-        ],
-      });
-      return;
-    }
+    const result = await performDailyCheckin(
+      notion,
+      entryId,
+      notionUserId,
+      buttonInteraction.user.username,
+    );
 
     if (result.status === "profile_not_found") {
-      await modalSubmission.editReply({
+      await buttonInteraction.editReply({
         flags: MessageFlags.IsComponentsV2,
         components: [
           buildErrorContainer(
             "## Haribot Profile Not Found",
-            `Found **${result.notionUserName}** in Notion, but no matching row was found in [Haribot Quests Profiles](${HARIBOT_PROFILES_URL}).`,
+            `Your linked Notion account doesn't have a matching row in [Haribot Quests Profiles](${HARIBOT_PROFILES_URL}).`,
           ),
         ],
       });
@@ -1423,7 +1348,7 @@ async function handleCheckinButton(
     }
 
     if (result.status === "already_checked_in") {
-      await modalSubmission.editReply({
+      await buttonInteraction.editReply({
         flags: MessageFlags.IsComponentsV2,
         components: [
           new ContainerBuilder()
@@ -1441,7 +1366,7 @@ async function handleCheckinButton(
       return;
     }
 
-    await modalSubmission.editReply({
+    await buttonInteraction.editReply({
       flags: MessageFlags.IsComponentsV2,
       components: [
         new ContainerBuilder()
@@ -1467,7 +1392,7 @@ async function handleCheckinButton(
     await onCheckedIn(result.totalCheckedIn);
   } catch (error) {
     console.error("Failed to process /quests checkin:", error);
-    await modalSubmission.editReply({
+    await buttonInteraction.editReply({
       flags: MessageFlags.IsComponentsV2,
       components: [
         buildErrorContainer(
