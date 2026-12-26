@@ -1,12 +1,40 @@
 services:
   bot:
+    image: ghcr.io/gdsc-plm/luxie-bot:latest
     container_name: luxie-bot
-    build:
-      context: .
-      dockerfile: Dockerfile
     restart: unless-stopped
     env_file:
       - .env
     environment:
       - NODE_ENV=production
       - TZ=Asia/Manila
+      - BACKEND_URL=http://core:8000
+      - WS_URL=ws://core:8000/ws
+    depends_on:
+      - core
+
+  core:
+    image: ghcr.io/gdsc-plm/luxie-core:latest
+    container_name: luxie-core
+    restart: unless-stopped
+    ports:
+      - "8000:8000"
+    env_file:
+      - .env
+    environment:
+      - VALKEY_URL=valkey://valkey:6379
+    depends_on:
+      - valkey
+
+  valkey:
+    image: valkey/valkey:8
+    container_name: luxie-valkey
+    restart: unless-stopped
+
+  watchtower:
+    image: containrrr/watchtower
+    container_name: watchtower
+    restart: unless-stopped
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock
+    command: --interval 300 --cleanup luxie-bot luxie-core
