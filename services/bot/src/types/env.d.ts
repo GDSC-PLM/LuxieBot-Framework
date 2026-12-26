@@ -5,6 +5,7 @@ declare global {
       CLIENT_ID: string;
       GUILD_ID: string;
       DB_URI: string;
+      BACKEND_URL?: string;
       WS_URL?: string;
       API_TOKEN: string;
       CLIENT_HEADER: string;
