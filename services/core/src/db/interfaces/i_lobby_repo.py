@@ -1,15 +1,21 @@
 from abc import ABC, abstractmethod
 from typing import Optional, Dict, Any, List
 
-class ILobbyRepository(ABC):
 
+class ILobbyRepository(ABC):
     @abstractmethod
     async def initialize(self) -> None:
         """Initialize the collection with necessary indexes for fast lookup and cleanup."""
         pass
 
     @abstractmethod
-    async def create_lobby(self, lobby_id: str, host_nexsplit_uid: str, max_players: int = 10, region: str = "EU") -> bool:
+    async def create_lobby(
+        self,
+        lobby_id: str,
+        host_nexsplit_uid: str,
+        max_players: int = 10,
+        region: str = "EU",
+    ) -> bool:
         """Create a new game lobby with the host added as the first player."""
         pass
 
@@ -39,17 +45,23 @@ class ILobbyRepository(ABC):
         pass
 
     @abstractmethod
-    async def vote_to_start_match(self, lobby_id: str, voter_uid: str) -> Dict[str, Any]:
+    async def vote_to_start_match(
+        self, lobby_id: str, voter_uid: str
+    ) -> Dict[str, Any]:
         """Register a start vote and handle immediate match initiation."""
         pass
 
     @abstractmethod
-    async def vote_to_end_match(self, lobby_id: str, voter_uid: str, is_staff: bool = False) -> Dict[str, Any]:
+    async def vote_to_end_match(
+        self, lobby_id: str, voter_uid: str, is_staff: bool = False
+    ) -> Dict[str, Any]:
         """End the match instantly via staff override or by logging cumulative votes."""
         pass
 
     @abstractmethod
-    async def vote_to_cancel_match(self, lobby_id: str, voter_uid: str, is_staff: bool = False) -> Dict[str, Any]:
+    async def vote_to_cancel_match(
+        self, lobby_id: str, voter_uid: str, is_staff: bool = False
+    ) -> Dict[str, Any]:
         """Cancel a match instantly via staff override or by logging cumulative votes."""
         pass
 
