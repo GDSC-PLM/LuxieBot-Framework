@@ -7,6 +7,7 @@ import {
   findProfileForNotionUser,
   findQuest,
   getUniqueGuilds,
+  isQuestExpired,
   performDailyCheckin,
   type HaribotProfile,
   type HaribotQuest,
@@ -16,6 +17,7 @@ import {
   buildCheckinContainer,
   buildLeaderboardContainer,
   buildQuestBoardContainer,
+  buildQuestDetailContainer,
 } from "@/services/haribot/views";
 import { resolvePaginationPage } from "@/utils/discordV2";
 
@@ -93,6 +95,46 @@ describe("HaribotService pure helpers", () => {
         difficulty: "easy",
       }).map((q) => q.id),
     ).toEqual(["q-ok", "q-rel", "q-person"]);
+  });
+
+  test("isQuestExpired handles dates, timestamps, and null expirations", () => {
+    // 2026-12-27T12:00:00+08:00
+    const now = Date.parse("2026-12-27T04:00:00.000Z");
+    const today = "2026-12-27";
+
+    expect(isQuestExpired({ expiresAt: "2026-12-26", expiresAtTimestamp: null }, now, today)).toBe(
+      true,
+    );
+    expect(isQuestExpired({ expiresAt: "2026-12-27", expiresAtTimestamp: now - 1 }, now, today)).toBe(
+      true,
+    );
+    expect(isQuestExpired({ expiresAt: "2026-12-27", expiresAtTimestamp: now + 1 }, now, today)).toBe(
+      false,
+    );
+    expect(isQuestExpired({ expiresAt: "2026-12-28", expiresAtTimestamp: null }, now, today)).toBe(
+      false,
+    );
+    expect(isQuestExpired({ expiresAt: null, expiresAtTimestamp: null }, now, today)).toBe(false);
+  });
+
+  test("filterQuests supports expiredOnly and sorts expired quests most-recent first", () => {
+    const now = Date.parse("2026-12-27T04:00:00.000Z");
+    const quests = [
+      makeQuest({ id: "active-1", expiresAt: "2026-12-30", guilds: ["Tech Guild"] }),
+      makeQuest({ id: "exp-old", expiresAt: "2026-12-20", guilds: ["Tech Guild"] }),
+      makeQuest({ id: "exp-new", expiresAt: "2026-12-25", guilds: ["Tech Guild"] }),
+      makeQuest({ id: "exp-art", expiresAt: "2026-12-26", guilds: ["Art Guild"] }),
+      makeQuest({ id: "no-exp", expiresAt: null, guilds: ["Tech Guild"] }),
+    ];
+
+    expect(
+      filterQuests(quests, { expiredOnly: true, guild: "tech guild" }, now).map((q) => q.id),
+    ).toEqual(["exp-new", "exp-old"]);
+
+    expect(filterQuests(quests, { expiredOnly: false }, now).map((q) => q.id)).toEqual([
+      "active-1",
+      "no-exp",
+    ]);
   });
 
   test("findQuest matches id, exact title, then substring", () => {
@@ -229,6 +271,43 @@ describe("discordV2 and Haribot views", () => {
     );
     expect(unlinked).not.toContain("Hiding claimed for");
     expect(unlinked).not.toContain(HARIBOT_CUSTOM_IDS.boardToggleClaimed);
+
+    const activeWithExpiredToggle = JSON.stringify(
+      buildQuestBoardContainer([makeQuest()], 0, {
+        canToggleExpired: true,
+        showExpired: false,
+      }).toJSON(),
+    );
+    expect(activeWithExpiredToggle).toContain(HARIBOT_CUSTOM_IDS.boardToggleExpired);
+    expect(activeWithExpiredToggle).toContain("Show Expired Quests");
+    expect(activeWithExpiredToggle).not.toContain("**Expired Quests**");
+
+    const expiredBoard = JSON.stringify(
+      buildQuestBoardContainer([makeQuest({ expiresAt: "2020-01-15" })], 0, {
+        canToggleExpired: true,
+        showExpired: true,
+      }).toJSON(),
+    );
+    expect(expiredBoard).toContain("**Expired Quests**");
+    expect(expiredBoard).toContain(HARIBOT_CUSTOM_IDS.boardToggleExpired);
+    expect(expiredBoard).toContain("Show Active Quests");
+    expect(expiredBoard).toContain("⌛ Expired (2020-01-15)");
+    expect(expiredBoard).not.toContain("d left");
+
+    const emptyExpired = JSON.stringify(
+      buildQuestBoardContainer([], 0, {
+        canToggleExpired: true,
+        showExpired: true,
+      }).toJSON(),
+    );
+    expect(emptyExpired).toContain("No expired quests match your filters right now.");
+    expect(emptyExpired).toContain(HARIBOT_CUSTOM_IDS.boardToggleExpired);
+    expect(emptyExpired).toContain("Show Active Quests");
+
+    const expiredDetail = JSON.stringify(
+      buildQuestDetailContainer(makeQuest({ expiresAt: "2020-01-15" })).toJSON(),
+    );
+    expect(expiredDetail).toContain("`2020-01-15` (⌛ Expired)");
   });
 
   test("buildCheckinContainer uses HARIBOT_CUSTOM_IDS.checkin", () => {

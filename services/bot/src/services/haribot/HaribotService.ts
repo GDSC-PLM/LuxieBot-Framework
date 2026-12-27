@@ -67,6 +67,7 @@ export interface QuestBoardFilter {
   difficulty?: string | null;
   notionUserId?: string | null;
   profile?: HaribotProfile | null;
+  expiredOnly?: boolean;
 }
 
 export type LeaderboardSort = "xp" | "gold" | "mana";
@@ -227,16 +228,34 @@ export function compareProfiles(
   return b.xp - a.xp || b.gold - a.gold || a.name.localeCompare(b.name);
 }
 
+export function isQuestExpired(
+  quest: Pick<HaribotQuest, "expiresAt" | "expiresAtTimestamp">,
+  now = Date.now(),
+  today = manilaDate(new Date(now)),
+): boolean {
+  if (quest.expiresAt && quest.expiresAt < today) return true;
+  if (quest.expiresAtTimestamp !== null && quest.expiresAtTimestamp < now) return true;
+  return false;
+}
+
 export function isQuestClaimedByProfile(quest: HaribotQuest, profile: HaribotProfile): boolean {
   if (profile.recentQuestIds.includes(quest.id)) return true;
   return quest.claimedByIds.some((id) => profile.notionUserIds.includes(id));
 }
 
-export function filterQuests(quests: HaribotQuest[], filters: QuestBoardFilter): HaribotQuest[] {
+export function filterQuests(
+  quests: HaribotQuest[],
+  filters: QuestBoardFilter,
+  now = Date.now(),
+): HaribotQuest[] {
   const guildLower = filters.guild?.toLowerCase() ?? null;
   const difficultyLower = filters.difficulty?.toLowerCase() ?? null;
+  const today = filters.expiredOnly !== undefined ? manilaDate(new Date(now)) : "";
 
-  return quests.filter((quest) => {
+  const filtered = quests.filter((quest) => {
+    if (filters.expiredOnly !== undefined && isQuestExpired(quest, now, today) !== filters.expiredOnly) {
+      return false;
+    }
     if (guildLower && !quest.guilds.some((g) => g.toLowerCase() === guildLower)) {
       return false;
     }
@@ -251,6 +270,20 @@ export function filterQuests(quests: HaribotQuest[], filters: QuestBoardFilter):
     }
     return true;
   });
+
+  if (filters.expiredOnly) {
+    return filtered.sort((a, b) => {
+      if (a.expiresAt && b.expiresAt && a.expiresAt !== b.expiresAt) {
+        return b.expiresAt.localeCompare(a.expiresAt);
+      }
+      if (a.expiresAtTimestamp !== null && b.expiresAtTimestamp !== null && a.expiresAtTimestamp !== b.expiresAtTimestamp) {
+        return b.expiresAtTimestamp - a.expiresAtTimestamp;
+      }
+      return a.title.localeCompare(b.title);
+    });
+  }
+
+  return filtered;
 }
 
 export function findQuest(quests: HaribotQuest[], query: string): HaribotQuest | null {
@@ -300,7 +333,7 @@ export function findProfileForNotionUser(
   return profiles.find((profile) => profile.notionUserIds.includes(notionUserId)) ?? null;
 }
 
-export async function fetchActiveQuests(
+export async function fetchAllQuests(
   notion: NotionClient,
   bypassCache = false,
 ): Promise<HaribotQuest[]> {
@@ -309,26 +342,27 @@ export async function fetchActiveQuests(
     if (cached) return cached;
   }
 
-  const now = Date.now();
-  const today = manilaDate(new Date(now));
   const pages = await queryAllPages(notion, HARIBOT_QUESTS_DATA_SOURCE_ID);
 
-  const quests = pages
-    .map(parseQuestPage)
-    .filter((quest) => {
-      if (quest.expiresAt && quest.expiresAt < today) return false;
-      if (quest.expiresAtTimestamp !== null && quest.expiresAtTimestamp < now) return false;
-      return true;
-    })
-    .sort((a, b) => {
-      if (a.expiresAt && b.expiresAt) return a.expiresAt.localeCompare(b.expiresAt);
-      if (a.expiresAt) return -1;
-      if (b.expiresAt) return 1;
-      return a.title.localeCompare(b.title);
-    });
+  const quests = pages.map(parseQuestPage).sort((a, b) => {
+    if (a.expiresAt && b.expiresAt) return a.expiresAt.localeCompare(b.expiresAt);
+    if (a.expiresAt) return -1;
+    if (b.expiresAt) return 1;
+    return a.title.localeCompare(b.title);
+  });
 
   questsCache.set(quests);
   return quests;
+}
+
+export async function fetchActiveQuests(
+  notion: NotionClient,
+  bypassCache = false,
+): Promise<HaribotQuest[]> {
+  const now = Date.now();
+  const today = manilaDate(new Date(now));
+  const quests = await fetchAllQuests(notion, bypassCache);
+  return quests.filter((quest) => !isQuestExpired(quest, now, today));
 }
 
 export async function fetchLeaderboard(

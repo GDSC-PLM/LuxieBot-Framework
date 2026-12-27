@@ -10,6 +10,7 @@ import type { ChatCommand } from "@/types/discord";
 import { getLinkedNotionAccount } from "@/services/NotionLinkService";
 import {
   fetchActiveQuests,
+  fetchAllQuests,
   fetchLeaderboard,
   fetchTodayCheckin,
   filterAndSortProfiles,
@@ -91,9 +92,10 @@ async function handleBoardSubcommand(
   const guildFilter = interaction.options.getString("guild")?.trim() || null;
   const difficultyFilter = interaction.options.getString("difficulty")?.trim() || null;
   const showClaimed = interaction.options.getBoolean("show_claimed") ?? false;
+  const showExpiredOption = interaction.options.getBoolean("show_expired") ?? false;
 
   const [allQuests, linkedAccount] = await Promise.all([
-    fetchActiveQuests(notion),
+    fetchAllQuests(notion),
     getLinkedNotionAccount(interaction.user.id).catch((error) => {
       console.warn("Failed to look up linked Notion account for /quests board:", error);
       return null;
@@ -110,12 +112,14 @@ async function handleBoardSubcommand(
     : null;
 
   let hideClaimed = canToggleClaimed && !showClaimed;
+  let showExpired = showExpiredOption;
   const getFilteredQuests = () =>
     filterQuests(allQuests, {
       guild: guildFilter,
       difficulty: difficultyFilter,
       notionUserId: hideClaimed ? (linkedAccount?.notion_user_id ?? null) : null,
       profile: hideClaimed ? linkedProfile : null,
+      expiredOnly: showExpired,
     });
 
   let filtered = getFilteredQuests();
@@ -134,13 +138,15 @@ async function handleBoardSubcommand(
             hiddenFor: hideClaimed ? linkedDisplayName : null,
             canToggleClaimed,
             hideClaimed,
+            canToggleExpired: true,
+            showExpired,
           },
           disabled,
         );
 
   return attachInteractiveView(interaction, {
     render,
-    interactive: filtered.length > 0 || canToggleClaimed,
+    interactive: true,
     ownerOnlyMessage: "Only the user who ran `/quests` can interact with this board.",
     onAction: async (i) => {
       if (i.isStringSelectMenu() && i.customId === HARIBOT_CUSTOM_IDS.boardSelect) {
@@ -162,6 +168,14 @@ async function handleBoardSubcommand(
 
       if (i.customId === HARIBOT_CUSTOM_IDS.boardToggleClaimed && canToggleClaimed) {
         hideClaimed = !hideClaimed;
+        filtered = getFilteredQuests();
+        currentPage = 0;
+        selectedQuest = null;
+        return true;
+      }
+
+      if (i.customId === HARIBOT_CUSTOM_IDS.boardToggleExpired) {
+        showExpired = !showExpired;
         filtered = getFilteredQuests();
         currentPage = 0;
         selectedQuest = null;
@@ -278,7 +292,7 @@ const SUBCOMMANDS: Record<QuestSubcommand, SubcommandSpec> = {
   board: {
     execute: handleBoardSubcommand,
     autocomplete: {
-      guild: async (notion, query) => buildGuildChoices(await fetchActiveQuests(notion), query),
+      guild: async (notion, query) => buildGuildChoices(await fetchAllQuests(notion), query),
     },
   },
   details: {
@@ -344,6 +358,9 @@ const command: ChatCommand = {
             .setName("show_claimed")
             .setDescription("Include quests you have already claimed")
             .setRequired(false),
+        )
+        .addBooleanOption((opt) =>
+          opt.setName("show_expired").setDescription("Show expired quests only").setRequired(false),
         ),
     )
     .addSubcommand((sub) =>

@@ -23,6 +23,7 @@ import {
   DAILY_CHECKIN_XP,
   HARIBOT_PROFILES_URL,
   HARIBOT_QUESTS_URL,
+  isQuestExpired,
   type DailyCheckinEntry,
   type DailyCheckinResult,
   type HaribotProfile,
@@ -38,6 +39,7 @@ export const HARIBOT_CUSTOM_IDS = {
   boardSelect: "quests_select",
   boardBack: "quests_back",
   boardToggleClaimed: "quests_toggle_claimed",
+  boardToggleExpired: "quests_toggle_expired",
   leaderboardPagination: "leaderboard",
   checkinPrefix: "quests_checkin",
   checkin: (entryId: string) => `quests_checkin:${entryId}`,
@@ -70,22 +72,24 @@ function formatBoardGuilds(guilds: string[]): string {
   return guilds.map((g) => g.replace(/\s+Guild$/i, "")).join(", ");
 }
 
-function formatBoardExpiration(expiresAt: string | null, today: string): string {
-  if (!expiresAt) return "⏳ No expiration";
-  const diff = daysBetween(today, expiresAt);
+function formatBoardExpiration(quest: HaribotQuest, today: string, now: number): string {
+  if (!quest.expiresAt) return "⏳ No expiration";
+  if (isQuestExpired(quest, now, today)) return `⌛ Expired (${quest.expiresAt})`;
+  const diff = daysBetween(today, quest.expiresAt);
   if (diff === 0) return "⏰ Expires today";
   if (diff === 1) return "⏰ Expires tomorrow";
   if (diff <= 3) return `⏳ ${diff}d left`;
-  return `⏳ ${expiresAt}`;
+  return `⏳ ${quest.expiresAt}`;
 }
 
-function formatExpiration(expiresAt: string | null, today: string): string {
-  if (!expiresAt) return "No expiration";
-  const diff = daysBetween(today, expiresAt);
-  if (diff === 0) return `\`${expiresAt}\` (⏰ Expires today!)`;
-  if (diff === 1) return `\`${expiresAt}\` (⏰ Expires tomorrow)`;
-  if (diff <= 3) return `\`${expiresAt}\` (⏳ ${diff} days left)`;
-  return `\`${expiresAt}\``;
+function formatExpiration(quest: HaribotQuest, today: string, now: number): string {
+  if (!quest.expiresAt) return "No expiration";
+  if (isQuestExpired(quest, now, today)) return `\`${quest.expiresAt}\` (⌛ Expired)`;
+  const diff = daysBetween(today, quest.expiresAt);
+  if (diff === 0) return `\`${quest.expiresAt}\` (⏰ Expires today!)`;
+  if (diff === 1) return `\`${quest.expiresAt}\` (⏰ Expires tomorrow)`;
+  if (diff <= 3) return `\`${quest.expiresAt}\` (⏳ ${diff} days left)`;
+  return `\`${quest.expiresAt}\``;
 }
 
 function formatReward(quest: HaribotQuest): string {
@@ -111,12 +115,13 @@ export function buildQuestDetailContainer(
   includeBackButton = false,
   disabled = false,
 ): ContainerBuilder {
-  const today = manilaDate();
+  const now = Date.now();
+  const today = manilaDate(new Date(now));
   const metaLines = [
     formatDifficulty(quest.difficulty),
     `🛡️ ${quest.guilds.join(", ")}`,
     formatReward(quest),
-    `⏳ ${formatExpiration(quest.expiresAt, today)}`,
+    `⏳ ${formatExpiration(quest, today, now)}`,
   ].join("\n");
 
   const buttons: ButtonBuilder[] = [
@@ -145,17 +150,39 @@ export function buildQuestDetailContainer(
     .addActionRowComponents(new ActionRowBuilder<ButtonBuilder>().addComponents(...buttons));
 }
 
-function buildClaimedToggleRow(
-  hideClaimed: boolean,
+function buildBoardToggleRow(
+  options: {
+    canToggleClaimed?: boolean;
+    hideClaimed?: boolean;
+    canToggleExpired?: boolean;
+    showExpired?: boolean;
+  },
   disabled = false,
-): ActionRowBuilder<ButtonBuilder> {
-  return new ActionRowBuilder<ButtonBuilder>().addComponents(
-    new ButtonBuilder()
-      .setCustomId(HARIBOT_CUSTOM_IDS.boardToggleClaimed)
-      .setLabel(hideClaimed ? "Show Claimed Quests" : "Hide Claimed Quests")
-      .setStyle(ButtonStyle.Secondary)
-      .setDisabled(disabled),
-  );
+): ActionRowBuilder<ButtonBuilder> | null {
+  const buttons: ButtonBuilder[] = [];
+
+  if (options.canToggleClaimed) {
+    buttons.push(
+      new ButtonBuilder()
+        .setCustomId(HARIBOT_CUSTOM_IDS.boardToggleClaimed)
+        .setLabel(options.hideClaimed ? "Show Claimed Quests" : "Hide Claimed Quests")
+        .setStyle(ButtonStyle.Secondary)
+        .setDisabled(disabled),
+    );
+  }
+
+  if (options.canToggleExpired) {
+    buttons.push(
+      new ButtonBuilder()
+        .setCustomId(HARIBOT_CUSTOM_IDS.boardToggleExpired)
+        .setLabel(options.showExpired ? "Show Active Quests" : "Show Expired Quests")
+        .setStyle(ButtonStyle.Secondary)
+        .setDisabled(disabled),
+    );
+  }
+
+  if (buttons.length === 0) return null;
+  return new ActionRowBuilder<ButtonBuilder>().addComponents(...buttons);
 }
 
 export function buildQuestBoardContainer(
@@ -167,30 +194,35 @@ export function buildQuestBoardContainer(
     hiddenFor?: string | null;
     canToggleClaimed?: boolean;
     hideClaimed?: boolean;
+    canToggleExpired?: boolean;
+    showExpired?: boolean;
   },
   disabled = false,
 ): ContainerBuilder {
   const totalPages = getTotalPages(quests.length, PAGE_SIZE);
   const safePage = Math.min(Math.max(0, page), totalPages - 1);
   const slice = quests.slice(safePage * PAGE_SIZE, (safePage + 1) * PAGE_SIZE);
-  const today = manilaDate();
+  const now = Date.now();
+  const today = manilaDate(new Date(now));
 
   const filterLabels: string[] = [];
+  if (filters.showExpired) filterLabels.push("**Expired Quests**");
   if (filters.guild) filterLabels.push(`Guild: **${filters.guild}**`);
   if (filters.difficulty) filterLabels.push(`Difficulty: **${filters.difficulty}**`);
   if (filters.hiddenFor) filterLabels.push(`Hiding claimed for **${filters.hiddenFor}**`);
   const filterSubtitle = filterLabels.length ? `\n*${filterLabels.join(" | ")}*` : "";
 
+  const toggleRow = buildBoardToggleRow(filters, disabled);
   const header = `[**Haribot Quests**](${HARIBOT_QUESTS_URL})${filterSubtitle}`;
   if (slice.length === 0) {
     const emptyContainer = buildInfoContainer(
       header,
-      "No active quests match your filters right now.",
+      filters.showExpired
+        ? "No expired quests match your filters right now."
+        : "No active quests match your filters right now.",
     );
-    if (filters.canToggleClaimed) {
-      emptyContainer.addActionRowComponents(
-        buildClaimedToggleRow(Boolean(filters.hideClaimed), disabled),
-      );
+    if (toggleRow) {
+      emptyContainer.addActionRowComponents(toggleRow);
     }
     return emptyContainer;
   }
@@ -203,7 +235,7 @@ export function buildQuestBoardContainer(
         titleLine,
         `-# 🛡️ ${formatBoardGuilds(quest.guilds)}`,
         `-# **${formatReward(quest)}**`,
-        `-# ${formatBoardExpiration(quest.expiresAt, today)}`,
+        `-# ${formatBoardExpiration(quest, today, now)}`,
       ].join("\n");
     })
     .join("\n\n");
@@ -230,10 +262,8 @@ export function buildQuestBoardContainer(
     );
   }
 
-  if (filters.canToggleClaimed) {
-    container.addActionRowComponents(
-      buildClaimedToggleRow(Boolean(filters.hideClaimed), disabled),
-    );
+  if (toggleRow) {
+    container.addActionRowComponents(toggleRow);
   }
 
   return container;
