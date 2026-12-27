@@ -9,25 +9,38 @@ import {
   TextDisplayBuilder,
 } from "discord.js";
 import {
+  ACCENT_COLOR,
+  REMINDER_COLOR,
+  SUCCESS_COLOR,
+  buildErrorContainer,
+  buildInfoContainer,
+  buildPaginationRow,
+  getTotalPages,
+} from "@/utils/discordV2";
+import { daysBetween, manilaDate, truncate } from "@/utils/format";
+import {
   DAILY_CHECKIN_URL,
   DAILY_CHECKIN_XP,
   HARIBOT_PROFILES_URL,
   HARIBOT_QUESTS_URL,
-  daysBetween,
-  manilaDate,
-  truncate,
   type DailyCheckinEntry,
+  type DailyCheckinResult,
   type HaribotProfile,
   type HaribotQuest,
   type LeaderboardSort,
 } from "./HaribotService";
 
-export const ACCENT_COLOR = 0xfbec5d;
-export const REMINDER_COLOR = 0xfbbc04;
-export const SUCCESS_COLOR = 0x34a853;
-export const ERROR_COLOR = 0xff0000;
 export const PAGE_SIZE = 5;
 export const LEADERBOARD_PAGE_SIZE = 10;
+
+export const HARIBOT_CUSTOM_IDS = {
+  boardPagination: "quests",
+  boardSelect: "quests_select",
+  boardBack: "quests_back",
+  leaderboardPagination: "leaderboard",
+  checkinPrefix: "quests_checkin",
+  checkin: (entryId: string) => `quests_checkin:${entryId}`,
+} as const;
 
 const DIFFICULTY_EMOJI: Record<string, string> = {
   easy: "🟢",
@@ -41,26 +54,6 @@ const SORT_LABELS: Record<LeaderboardSort, string> = {
   gold: "Current Gold",
   mana: "Mana",
 };
-
-export function getErrorMessage(err: unknown): string {
-  return err instanceof Error ? err.message : String(err);
-}
-
-export function buildInfoContainer(
-  title: string,
-  body: string,
-  accentColor = ACCENT_COLOR,
-): ContainerBuilder {
-  return new ContainerBuilder()
-    .setAccentColor(accentColor)
-    .addTextDisplayComponents(new TextDisplayBuilder().setContent(title))
-    .addSeparatorComponents(new SeparatorBuilder().setDivider(true))
-    .addTextDisplayComponents(new TextDisplayBuilder().setContent(body));
-}
-
-export function buildErrorContainer(title: string, message: string): ContainerBuilder {
-  return buildInfoContainer(title, message, ERROR_COLOR);
-}
 
 function getDifficultyEmoji(difficulty: string): string | undefined {
   return DIFFICULTY_EMOJI[difficulty.trim().toLowerCase()];
@@ -112,57 +105,6 @@ function formatPlacement(position: number): string {
   return `**${position}.**`;
 }
 
-export function buildPaginationRow(
-  prefix: string,
-  safePage: number,
-  totalPages: number,
-  disabled = false,
-): ActionRowBuilder<ButtonBuilder> {
-  const isFirst = disabled || safePage === 0;
-  const isLast = disabled || safePage >= totalPages - 1;
-
-  return new ActionRowBuilder<ButtonBuilder>().addComponents(
-    new ButtonBuilder()
-      .setCustomId(`${prefix}_first`)
-      .setLabel("◀◀\uFE0E")
-      .setStyle(ButtonStyle.Secondary)
-      .setDisabled(isFirst),
-    new ButtonBuilder()
-      .setCustomId(`${prefix}_prev`)
-      .setLabel("◀\uFE0E")
-      .setStyle(ButtonStyle.Secondary)
-      .setDisabled(isFirst),
-    new ButtonBuilder()
-      .setCustomId(`${prefix}_page_indicator`)
-      .setLabel(`${safePage + 1}/${totalPages}`)
-      .setStyle(ButtonStyle.Secondary)
-      .setDisabled(true),
-    new ButtonBuilder()
-      .setCustomId(`${prefix}_next`)
-      .setLabel("▶\uFE0E")
-      .setStyle(ButtonStyle.Secondary)
-      .setDisabled(isLast),
-    new ButtonBuilder()
-      .setCustomId(`${prefix}_last`)
-      .setLabel("▶▶\uFE0E")
-      .setStyle(ButtonStyle.Secondary)
-      .setDisabled(isLast),
-  );
-}
-
-export function resolvePaginationPage(
-  customId: string,
-  prefix: string,
-  currentPage: number,
-  totalPages: number,
-): number {
-  if (customId === `${prefix}_first`) return 0;
-  if (customId === `${prefix}_prev`) return Math.max(0, currentPage - 1);
-  if (customId === `${prefix}_next`) return Math.min(totalPages - 1, currentPage + 1);
-  if (customId === `${prefix}_last`) return totalPages - 1;
-  return currentPage;
-}
-
 export function buildQuestDetailContainer(
   quest: HaribotQuest,
   includeBackButton = false,
@@ -183,7 +125,7 @@ export function buildQuestDetailContainer(
   if (includeBackButton) {
     buttons.unshift(
       new ButtonBuilder()
-        .setCustomId("quests_back")
+        .setCustomId(HARIBOT_CUSTOM_IDS.boardBack)
         .setLabel("◀")
         .setStyle(ButtonStyle.Secondary)
         .setDisabled(disabled),
@@ -212,7 +154,7 @@ export function buildQuestBoardContainer(
   },
   disabled = false,
 ): ContainerBuilder {
-  const totalPages = Math.max(1, Math.ceil(quests.length / PAGE_SIZE));
+  const totalPages = getTotalPages(quests.length, PAGE_SIZE);
   const safePage = Math.min(Math.max(0, page), totalPages - 1);
   const slice = quests.slice(safePage * PAGE_SIZE, (safePage + 1) * PAGE_SIZE);
   const today = manilaDate();
@@ -247,7 +189,7 @@ export function buildQuestBoardContainer(
   const container = buildInfoContainer(header, truncate(listBody, 3500));
 
   const selectMenu = new StringSelectMenuBuilder()
-    .setCustomId("quests_select")
+    .setCustomId(HARIBOT_CUSTOM_IDS.boardSelect)
     .setPlaceholder("Inspect a quest")
     .setDisabled(disabled)
     .addOptions(
@@ -261,7 +203,9 @@ export function buildQuestBoardContainer(
   );
 
   if (totalPages > 1) {
-    container.addActionRowComponents(buildPaginationRow("quests", safePage, totalPages, disabled));
+    container.addActionRowComponents(
+      buildPaginationRow(HARIBOT_CUSTOM_IDS.boardPagination, safePage, totalPages, disabled),
+    );
   }
 
   return container;
@@ -273,7 +217,7 @@ export function buildLeaderboardContainer(
   options: { guild?: string | null; sort: LeaderboardSort },
   disabled = false,
 ): ContainerBuilder {
-  const totalPages = Math.max(1, Math.ceil(profiles.length / LEADERBOARD_PAGE_SIZE));
+  const totalPages = getTotalPages(profiles.length, LEADERBOARD_PAGE_SIZE);
   const safePage = Math.min(Math.max(0, page), totalPages - 1);
   const slice = profiles.slice(
     safePage * LEADERBOARD_PAGE_SIZE,
@@ -294,7 +238,7 @@ export function buildLeaderboardContainer(
   const listBody = slice
     .map((profile, index) => {
       const position = safePage * LEADERBOARD_PAGE_SIZE + index + 1;
-      const guildTag = ` | ${profile.guilds.join(", ")}`;
+      const guildTag = profile.guilds.length > 0 ? ` | ${profile.guilds.join(", ")}` : "";
       return [
         `${formatPlacement(position)} **[${profile.name}](${profile.url})**${guildTag}`,
         `-# ** 🔋 ${profile.xp.toLocaleString()} XP** | 🪙 ${profile.gold.toLocaleString()} Gold | 🔮 ${profile.mana.toLocaleString()} Mana`,
@@ -306,7 +250,7 @@ export function buildLeaderboardContainer(
 
   if (totalPages > 1) {
     container.addActionRowComponents(
-      buildPaginationRow("leaderboard", safePage, totalPages, disabled),
+      buildPaginationRow(HARIBOT_CUSTOM_IDS.leaderboardPagination, safePage, totalPages, disabled),
     );
   }
 
@@ -329,7 +273,7 @@ export function buildCheckinContainer(entry: DailyCheckinEntry, disabled = false
 
   const row = new ActionRowBuilder<ButtonBuilder>().addComponents(
     new ButtonBuilder()
-      .setCustomId(`quests:checkin:${entry.id}`)
+      .setCustomId(HARIBOT_CUSTOM_IDS.checkin(entry.id))
       .setLabel(`Check in (+${DAILY_CHECKIN_XP} XP)`)
       .setStyle(ButtonStyle.Success)
       .setDisabled(disabled),
@@ -359,5 +303,89 @@ export function buildRemindersContainer(
     `## ⏰ HARIQUESTS — Expiring Soon (Next ${withinDays} Day${withinDays === 1 ? "" : "s"})`,
     lines.join("\n\n"),
     REMINDER_COLOR,
+  );
+}
+
+export function buildProfileNotFoundContainer(playerQuery: string): ContainerBuilder {
+  return buildErrorContainer(
+    "## Profile Not Found",
+    `Could not find a Notion profile matching \`${playerQuery}\`.`,
+  );
+}
+
+export function buildQuestNotFoundContainer(query: string): ContainerBuilder {
+  return buildErrorContainer(
+    "## Quest Not Found",
+    `Could not find an approved, unexpired quest matching \`${query}\`. Try \`/quests board\` to browse active quests.`,
+  );
+}
+
+export function buildRemindersPermissionErrorContainer(): ContainerBuilder {
+  return buildErrorContainer(
+    "## Permission Required",
+    "You need `Manage Messages` or `Manage Server` permissions to post quest reminders.",
+  );
+}
+
+export function buildInvalidChannelContainer(): ContainerBuilder {
+  return buildErrorContainer(
+    "## Invalid Channel",
+    "Please choose a text or announcement channel.",
+  );
+}
+
+export function buildRemindersSummaryContainer(
+  count: number,
+  withinDays: number,
+  channelId: string,
+): ContainerBuilder {
+  const summary =
+    count > 0
+      ? `Posted reminders for **${count}** quest${count === 1 ? "" : "s"} expiring within **${withinDays}** day${withinDays === 1 ? "" : "s"} to <#${channelId}>.`
+      : `No approved quests are expiring within the next **${withinDays}** day${withinDays === 1 ? "" : "s"}.`;
+
+  return buildInfoContainer("## Quest Reminders", summary);
+}
+
+export function buildNoDailyCheckinContainer(today: string): ContainerBuilder {
+  return buildInfoContainer(
+    "## No Daily Check-in Open",
+    `No check-in entry exists for \`${today}\` (UTC+8) yet. Once Notion creates today's row, run \`/quests checkin\` again or open [Daily Check-in](${DAILY_CHECKIN_URL}).`,
+    REMINDER_COLOR,
+  );
+}
+
+export function buildNotionNotLinkedContainer(): ContainerBuilder {
+  return buildErrorContainer(
+    "## Notion Account Not Linked",
+    "Your Discord account isn't linked to a Notion account yet. Run `/login` first.",
+  );
+}
+
+export function buildCheckinResultContainer(result: DailyCheckinResult): ContainerBuilder {
+  if (result.status === "profile_not_found") {
+    return buildErrorContainer(
+      "## Haribot Profile Not Found",
+      `Your linked Notion account doesn't have a matching row in [Haribot Quests Profiles](${HARIBOT_PROFILES_URL}).`,
+    );
+  }
+
+  if (result.status === "already_checked_in") {
+    return buildInfoContainer(
+      "## Already Checked In",
+      `**${result.profileName}** has already checked in today! Check back tomorrow (UTC+8) or view [today's entry in Notion](${result.url}).`,
+      REMINDER_COLOR,
+    );
+  }
+
+  return buildInfoContainer(
+    "## Daily Check-in Complete!",
+    [
+      `Welcome back, **${result.profileName}**!`,
+      `🔋 **XP Awarded:** +${DAILY_CHECKIN_XP} XP`,
+      `⭐ **Overall XP:** \`${result.previousXp}\` → \`${result.newXp}\``,
+      `👥 **Checked in today:** ${result.totalCheckedIn}`,
+    ].join("\n"),
+    SUCCESS_COLOR,
   );
 }

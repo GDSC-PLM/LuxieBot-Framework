@@ -3,6 +3,9 @@ import {
   ChatInputCommandInteraction,
   ContextMenuCommandInteraction,
   AutocompleteInteraction,
+  ButtonInteraction,
+  ModalSubmitInteraction,
+  AnySelectMenuInteraction,
   SlashCommandBuilder,
 } from "discord.js";
 import WebSocket from "ws";
@@ -19,11 +22,14 @@ export interface Command<
   cooldown?: number;
 }
 
-export interface ComponentHandler {
+export interface ComponentHandler<
+  T extends ButtonInteraction | ModalSubmitInteraction | AnySelectMenuInteraction =
+    | ButtonInteraction
+    | ModalSubmitInteraction
+    | AnySelectMenuInteraction,
+> {
   data: { customId: string };
-  execute: (
-    interaction: ButtonInteraction | ModalSubmitInteraction | AnySelectMenuInteraction,
-  ) => Promise<unknown>;
+  execute: (interaction: T) => Promise<unknown>;
 }
 
 export type ChatCommand = Command<ChatInputCommandInteraction>;

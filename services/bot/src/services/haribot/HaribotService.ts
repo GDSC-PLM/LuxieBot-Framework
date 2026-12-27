@@ -1,6 +1,6 @@
 import { isFullPage, type Client as NotionClient } from "@notionhq/client";
 import type { PageObjectResponse } from "@notionhq/client/build/src/api-endpoints";
-import type { ChatInputCommandInteraction } from "discord.js";
+import { addDays, manilaDate, truncate } from "@/utils/format";
 import {
   createTtlCache,
   extractMultiSelect,
@@ -26,7 +26,6 @@ const HARIBOT_PROFILES_DATA_SOURCE_ID = "27bc5d8d-20d0-8005-bf88-000b02430521";
 const DAILY_CHECKIN_DATA_SOURCE_ID = "390c5d8d-20d0-80d6-b389-000bfdab88e1";
 const PROFILE_DAILY_CHECKIN_FALLBACK = "Daily Check in\u00a0";
 
-const MANILA_OFFSET_MS = 8 * 60 * 60 * 1000;
 const CACHE_TTL_MS = 30_000;
 
 export interface HaribotQuest {
@@ -65,6 +64,12 @@ export interface DailyCheckinEntry {
   url: string;
 }
 
+export interface QuestBoardFilter {
+  guild?: string | null;
+  difficulty?: string | null;
+  profile?: HaribotProfile | null;
+}
+
 export type LeaderboardSort = "xp" | "gold" | "mana";
 
 export type DailyCheckinResult =
@@ -75,33 +80,31 @@ export type DailyCheckinResult =
       newXp: number;
       totalCheckedIn: number;
       url: string;
+      entry: DailyCheckinEntry;
     }
   | { status: "already_checked_in"; profileName: string; url: string }
   | { status: "profile_not_found" };
 
 const questsCache = createTtlCache<HaribotQuest[]>(CACHE_TTL_MS);
 const leaderboardCache = createTtlCache<HaribotProfile[]>(CACHE_TTL_MS);
+const checkinLocks = new Map<string, Promise<void>>();
 
-export function manilaDate(value: Date | string = new Date()): string {
-  const date = new Date(value);
-  return new Date(date.getTime() + MANILA_OFFSET_MS).toISOString().slice(0, 10);
-}
+function withCheckinLock<T>(entryId: string, fn: () => Promise<T>): Promise<T> {
+  const previous = checkinLocks.get(entryId) ?? Promise.resolve();
+  const result = previous.then(fn, fn);
+  const tail = result.then(
+    () => undefined,
+    () => undefined,
+  );
 
-export function addDays(dateString: string, days: number): string {
-  const date = new Date(`${dateString}T00:00:00Z`);
-  date.setUTCDate(date.getUTCDate() + days);
-  return date.toISOString().slice(0, 10);
-}
+  checkinLocks.set(entryId, tail);
+  void tail.finally(() => {
+    if (checkinLocks.get(entryId) === tail) {
+      checkinLocks.delete(entryId);
+    }
+  });
 
-export function daysBetween(fromDate: string, toDate: string): number {
-  const from = new Date(`${fromDate}T00:00:00Z`).getTime();
-  const to = new Date(`${toDate}T00:00:00Z`).getTime();
-  return Math.round((to - from) / 86_400_000);
-}
-
-export function truncate(text: string, maxLength: number): string {
-  if (text.length <= maxLength) return text;
-  return `${text.slice(0, maxLength - 3).trimEnd()}...`;
+  return result;
 }
 
 export function parseLeaderboardSort(value: string | null): LeaderboardSort {
@@ -109,9 +112,10 @@ export function parseLeaderboardSort(value: string | null): LeaderboardSort {
   return "xp";
 }
 
-function parseExpiration(
-  page: PageObjectResponse,
-): { expiresAt: string | null; expiresAtTimestamp: number | null } {
+function parseExpiration(page: PageObjectResponse): {
+  expiresAt: string | null;
+  expiresAtTimestamp: number | null;
+} {
   const expirationProp = findProperty(page.properties, ["Expiration"]);
   if (!expirationProp || expirationProp.type !== "date") {
     throw new Error(`Quest ${page.id} has no valid Expiration property`);
@@ -131,7 +135,10 @@ function parseExpiration(
     throw new Error(`Quest ${page.id} has an invalid expiration: ${rawDate}`);
   }
 
-  return { expiresAt: manilaDate(parsed), expiresAtTimestamp: parsed.getTime() };
+  return {
+    expiresAt: manilaDate(parsed),
+    expiresAtTimestamp: parsed.getTime(),
+  };
 }
 
 function parseQuestPage(page: PageObjectResponse): HaribotQuest {
@@ -215,6 +222,107 @@ function parseDailyCheckinPage(page: PageObjectResponse): DailyCheckinEntry | nu
   };
 }
 
+export function compareProfiles(
+  a: HaribotProfile,
+  b: HaribotProfile,
+  sort: LeaderboardSort = "xp",
+): number {
+  if (sort === "gold") return b.gold - a.gold || b.xp - a.xp || a.name.localeCompare(b.name);
+  if (sort === "mana") return b.mana - a.mana || b.xp - a.xp || a.name.localeCompare(b.name);
+  return b.xp - a.xp || b.gold - a.gold || a.name.localeCompare(b.name);
+}
+
+export function isQuestClaimedByProfile(quest: HaribotQuest, profile: HaribotProfile): boolean {
+  if (profile.recentQuestIds.includes(quest.id)) return true;
+  return quest.claimedByIds.some((id) => profile.notionUserIds.includes(id));
+}
+
+export function filterQuests(quests: HaribotQuest[], filters: QuestBoardFilter): HaribotQuest[] {
+  const guildLower = filters.guild?.toLowerCase() ?? null;
+  const difficultyLower = filters.difficulty?.toLowerCase() ?? null;
+
+  return quests.filter((quest) => {
+    if (guildLower && !quest.guilds.some((g) => g.toLowerCase() === guildLower)) {
+      return false;
+    }
+    if (difficultyLower && quest.difficulty.toLowerCase() !== difficultyLower) {
+      return false;
+    }
+    if (filters.profile && isQuestClaimedByProfile(quest, filters.profile)) {
+      return false;
+    }
+    return true;
+  });
+}
+
+export function findQuest(quests: HaribotQuest[], query: string): HaribotQuest | null {
+  const q = query.toLowerCase();
+  return (
+    quests.find((quest) => quest.id === query) ??
+    quests.find((quest) => quest.title.toLowerCase() === q) ??
+    quests.find((quest) => quest.title.toLowerCase().includes(q)) ??
+    null
+  );
+}
+
+export function filterExpiringQuests(
+  quests: HaribotQuest[],
+  withinDays: number,
+  today = manilaDate(),
+): HaribotQuest[] {
+  const cutoff = addDays(today, withinDays);
+  return quests.filter(
+    (quest) => quest.expiresAt !== null && quest.expiresAt >= today && quest.expiresAt <= cutoff,
+  );
+}
+
+export function filterAndSortProfiles(
+  profiles: HaribotProfile[],
+  options: { guild?: string | null; sort: LeaderboardSort },
+): HaribotProfile[] {
+  const guildLower = options.guild?.toLowerCase() ?? null;
+  return profiles
+    .filter((profile) => {
+      if (!guildLower) return true;
+      return profile.guilds.some((g) => g.toLowerCase() === guildLower);
+    })
+    .sort((a, b) => compareProfiles(a, b, options.sort));
+}
+
+export function getUniqueGuilds(items: Array<{ guilds: string[] }>): string[] {
+  return Array.from(new Set(items.flatMap((item) => item.guilds))).sort((a, b) =>
+    a.localeCompare(b),
+  );
+}
+
+export function findMatchingProfile(
+  profiles: HaribotProfile[],
+  query: string | null,
+  fallbackNames: string[] = [],
+): HaribotProfile | null {
+  if (query) {
+    const q = query.toLowerCase();
+    return (
+      profiles.find((p) => p.id === query) ??
+      profiles.find((p) => p.name.toLowerCase() === q) ??
+      profiles.find((p) => p.notionUserNames.some((n) => n.toLowerCase() === q)) ??
+      profiles.find((p) => p.name.toLowerCase().includes(q)) ??
+      null
+    );
+  }
+
+  const candidates = fallbackNames.map((value) => value.trim().toLowerCase()).filter(Boolean);
+
+  for (const candidate of candidates) {
+    const match =
+      profiles.find((p) => p.name.toLowerCase() === candidate) ??
+      profiles.find((p) => p.notionUserNames.some((n) => n.toLowerCase() === candidate));
+    if (match) return match;
+  }
+
+  return null;
+}
+
 export async function fetchActiveQuests(
   notion: NotionClient,
   bypassCache = false,
@@ -256,9 +364,7 @@ export async function fetchLeaderboard(
   }
 
   const pages = await queryAllPages(notion, HARIBOT_PROFILES_DATA_SOURCE_ID);
-  const profiles = pages
-    .map(parseProfilePage)
-    .sort((a, b) => b.xp - a.xp || b.gold - a.gold || a.name.localeCompare(b.name));
+  const profiles = pages.map(parseProfilePage).sort((a, b) => compareProfiles(a, b, "xp"));
 
   leaderboardCache.set(profiles);
   return profiles;
@@ -286,45 +392,6 @@ export async function fetchTodayCheckin(
   return null;
 }
 
-export function isQuestClaimedByProfile(quest: HaribotQuest, profile: HaribotProfile): boolean {
-  if (profile.recentQuestIds.includes(quest.id)) return true;
-  return quest.claimedByIds.some((id) => profile.notionUserIds.includes(id));
-}
-
-export function findMatchingProfile(
-  profiles: HaribotProfile[],
-  query: string | null,
-  interaction: ChatInputCommandInteraction,
-): HaribotProfile | null {
-  if (query) {
-    const q = query.toLowerCase();
-    return (
-      profiles.find((p) => p.id === query) ??
-      profiles.find((p) => p.name.toLowerCase() === q) ??
-      profiles.find((p) => p.notionUserNames.some((n) => n.toLowerCase() === q)) ??
-      profiles.find((p) => p.name.toLowerCase().includes(q)) ??
-      null
-    );
-  }
-
-  const memberDisplayName =
-    interaction.member && "displayName" in interaction.member
-      ? interaction.member.displayName
-      : null;
-  const candidates = [memberDisplayName, interaction.user.globalName, interaction.user.username]
-    .map((value) => value?.trim().toLowerCase())
-    .filter((value): value is string => Boolean(value));
-
-  for (const candidate of candidates) {
-    const match =
-      profiles.find((p) => p.name.toLowerCase() === candidate) ??
-      profiles.find((p) => p.notionUserNames.some((n) => n.toLowerCase() === candidate));
-    if (match) return match;
-  }
-
-  return null;
-}
-
 async function findProfileByNotionUserId(
   notion: NotionClient,
   notionUserId: string,
@@ -345,104 +412,112 @@ async function findProfileByNotionUserId(
   return null;
 }
 
-export async function performDailyCheckin(
+export function performDailyCheckin(
   notion: NotionClient,
   entryId: string,
   notionUserId: string,
   fallbackName: string,
 ): Promise<DailyCheckinResult> {
-  const profilePage = await findProfileByNotionUserId(notion, notionUserId);
-  if (!profilePage) {
-    return { status: "profile_not_found" };
-  }
+  return withCheckinLock(entryId, async () => {
+    const [freshProfilePage, freshCheckinPage] = await Promise.all([
+      findProfileByNotionUserId(notion, notionUserId),
+      notion.pages.retrieve({ page_id: entryId }),
+    ]);
 
-  // Re-fetch both pages concurrently right before updating to minimize race windows.
-  const [freshCheckinPage, freshProfilePage] = await Promise.all([
-    notion.pages.retrieve({ page_id: entryId }),
-    notion.pages.retrieve({ page_id: profilePage.id }),
-  ]);
+    if (!freshProfilePage) {
+      return { status: "profile_not_found" };
+    }
+    if (!isFullPage(freshCheckinPage)) {
+      throw new Error("Could not retrieve the latest Daily Check-in entry from Notion.");
+    }
 
-  if (!isFullPage(freshCheckinPage)) {
-    throw new Error("Could not retrieve the latest Daily Check-in entry from Notion.");
-  }
-  if (!isFullPage(freshProfilePage)) {
-    throw new Error("Could not retrieve your Haribot profile from Notion.");
-  }
+    const profileName =
+      extractText(findProperty(freshProfilePage.properties, ["Name"])) || fallbackName;
+    const checkinPropKey =
+      findPropertyKey(freshProfilePage.properties, ["Daily Check in"]) ??
+      PROFILE_DAILY_CHECKIN_FALLBACK;
 
-  const profileName =
-    extractText(findProperty(freshProfilePage.properties, ["Name"])) || fallbackName;
-  const checkinPropKey =
-    findPropertyKey(freshProfilePage.properties, ["Daily Check in"]) ??
-    PROFILE_DAILY_CHECKIN_FALLBACK;
+    const existingPeopleIds = extractPeopleIds(
+      findProperty(freshCheckinPage.properties, ["Checked in"]),
+    );
+    const existingRelationIds = extractRelationIds(freshProfilePage.properties[checkinPropKey]);
 
-  const existingPeopleIds = extractPeopleIds(
-    findProperty(freshCheckinPage.properties, ["Checked in"]),
-  );
-  const existingRelationIds = extractRelationIds(freshProfilePage.properties[checkinPropKey]);
+    if (existingPeopleIds.includes(notionUserId) || existingRelationIds.includes(entryId)) {
+      return {
+        status: "already_checked_in",
+        profileName,
+        url: freshCheckinPage.url,
+      };
+    }
 
-  if (existingPeopleIds.includes(notionUserId) || existingRelationIds.includes(entryId)) {
-    return {
-      status: "already_checked_in",
-      profileName,
-      url: freshCheckinPage.url,
-    };
-  }
+    const mergedPeopleIds = Array.from(new Set([...existingPeopleIds, notionUserId]));
+    const mergedRelationIds = Array.from(new Set([...existingRelationIds, entryId]));
+    const previousXp =
+      extractNumber(findProperty(freshProfilePage.properties, ["Overall XP"])) ?? 0;
+    const previousNewXp =
+      extractNumber(findProperty(freshProfilePage.properties, ["Newly Obtained XP"])) ?? 0;
+    const newXp = previousXp + DAILY_CHECKIN_XP;
 
-  const mergedPeopleIds = Array.from(new Set([...existingPeopleIds, notionUserId]));
-  const mergedRelationIds = Array.from(new Set([...existingRelationIds, entryId]));
-  const previousXp = extractNumber(findProperty(freshProfilePage.properties, ["Overall XP"])) ?? 0;
-  const previousNewXp =
-    extractNumber(findProperty(freshProfilePage.properties, ["Newly Obtained XP"])) ?? 0;
-  const newXp = previousXp + DAILY_CHECKIN_XP;
-
-  // Update the profile first so a partial failure never locks the user out of XP.
-  await notion.pages.update({
-    page_id: profilePage.id,
-    properties: {
-      [checkinPropKey]: {
-        relation: mergedRelationIds.map((id) => ({ id })),
-      },
-      "Overall XP": { number: newXp },
-      "Newly Obtained XP": { number: DAILY_CHECKIN_XP },
-    },
-  });
-
-  try {
+    // Update the profile first so a partial failure never locks the user out of XP.
     await notion.pages.update({
-      page_id: entryId,
+      page_id: freshProfilePage.id,
       properties: {
-        "Checked in": {
-          people: mergedPeopleIds.map((id) => ({ id })),
+        [checkinPropKey]: {
+          relation: mergedRelationIds.map((id) => ({ id })),
         },
+        "Overall XP": { number: newXp },
+        "Newly Obtained XP": { number: DAILY_CHECKIN_XP },
       },
     });
-  } catch (error) {
-    // Best-effort rollback of the profile update if recording the check-in fails.
+
     try {
       await notion.pages.update({
-        page_id: profilePage.id,
+        page_id: entryId,
         properties: {
-          [checkinPropKey]: {
-            relation: existingRelationIds.map((id) => ({ id })),
+          "Checked in": {
+            people: mergedPeopleIds.map((id) => ({ id })),
           },
-          "Overall XP": { number: previousXp },
-          "Newly Obtained XP": { number: previousNewXp },
         },
       });
-    } catch (rollbackError) {
-      console.error("Failed to roll back Haribot profile check-in update:", rollbackError);
+    } catch (error) {
+      // Best-effort rollback of the profile update if recording the check-in fails.
+      try {
+        await notion.pages.update({
+          page_id: freshProfilePage.id,
+          properties: {
+            [checkinPropKey]: {
+              relation: existingRelationIds.map((id) => ({ id })),
+            },
+            "Overall XP": { number: previousXp },
+            "Newly Obtained XP": { number: previousNewXp },
+          },
+        });
+      } catch (rollbackError) {
+        console.error("Failed to roll back Haribot profile check-in update:", rollbackError);
+      }
+      throw error;
     }
-    throw error;
-  }
 
-  leaderboardCache.clear();
+    leaderboardCache.clear();
 
-  return {
-    status: "ok",
-    profileName,
-    previousXp,
-    newXp,
-    totalCheckedIn: mergedPeopleIds.length,
-    url: freshCheckinPage.url,
-  };
+    const parsedEntry = parseDailyCheckinPage(freshCheckinPage);
+    const entry: DailyCheckinEntry = parsedEntry
+      ? { ...parsedEntry, checkedInCount: mergedPeopleIds.length }
+      : {
+          id: entryId,
+          date: manilaDate(),
+          checkedInCount: mergedPeopleIds.length,
+          url: freshCheckinPage.url,
+        };
+
+    return {
+      status: "ok",
+      profileName,
+      previousXp,
+      newXp,
+      totalCheckedIn: mergedPeopleIds.length,
+      url: freshCheckinPage.url,
+      entry,
+    };
+  });
 }

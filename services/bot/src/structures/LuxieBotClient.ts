@@ -1,4 +1,11 @@
-import { Client, GatewayIntentBits, Collection } from "discord.js";
+import {
+  Client,
+  GatewayIntentBits,
+  Collection,
+  type AnySelectMenuInteraction,
+  type ButtonInteraction,
+  type ModalSubmitInteraction,
+} from "discord.js";
 import { Client as NotionClient } from "@notionhq/client";
 import type {
   ChatCommand,
@@ -14,9 +21,10 @@ export class LuxieBotClient extends Client {
   public chatCommands: Collection<string, ChatCommand> = new Collection();
   public contextCommands: Collection<string, ContextMenuCommand> = new Collection();
   public cooldowns: Collection<string, Collection<string, number>> = new Collection();
-  public buttons: Collection<string, ComponentHandler> = new Collection();
-  public modals: Collection<string, ComponentHandler> = new Collection();
-  public selectMenus: Collection<string, ComponentHandler> = new Collection();
+  public buttons: Collection<string, ComponentHandler<ButtonInteraction>> = new Collection();
+  public modals: Collection<string, ComponentHandler<ModalSubmitInteraction>> = new Collection();
+  public selectMenus: Collection<string, ComponentHandler<AnySelectMenuInteraction>> =
+    new Collection();
   public wsBridge?: WebSocket;
   public wsRequests: Map<string, WsRequestDetails> = new Map();
   public notion?: NotionClient;
