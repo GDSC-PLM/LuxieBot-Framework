@@ -417,7 +417,7 @@ const command: ChatCommand = {
         .addIntegerOption((opt) =>
           opt
             .setName("days")
-            .setDescription("Include quests expiring within this many days (default: 3)")
+            .setDescription("Show claimed quests only")
             .setMinValue(1)
             .setMaxValue(14)
             .setRequired(false),
