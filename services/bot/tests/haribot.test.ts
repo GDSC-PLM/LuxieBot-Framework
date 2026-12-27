@@ -191,12 +191,44 @@ describe("discordV2 and Haribot views", () => {
     expect(json).toContain("[WithGuild](https://notion.so/p-1)** | Core");
   });
 
-  test("buildQuestBoardContainer renders hiddenFor label when set and omits it when null", () => {
-    const withHidden = buildQuestBoardContainer([makeQuest()], 0, { hiddenFor: "Alice" });
-    const withoutHidden = buildQuestBoardContainer([makeQuest()], 0, { hiddenFor: null });
+  test("buildQuestBoardContainer renders hiddenFor label and claimed toggle button", () => {
+    const hiding = JSON.stringify(
+      buildQuestBoardContainer([makeQuest()], 0, {
+        hiddenFor: "Alice",
+        canToggleClaimed: true,
+        hideClaimed: true,
+      }).toJSON(),
+    );
+    expect(hiding).toContain("Hiding claimed for **Alice**");
+    expect(hiding).toContain(HARIBOT_CUSTOM_IDS.boardToggleClaimed);
+    expect(hiding).toContain("Show Claimed Quests");
 
-    expect(JSON.stringify(withHidden.toJSON())).toContain("Hiding claimed for **Alice**");
-    expect(JSON.stringify(withoutHidden.toJSON())).not.toContain("Hiding claimed for");
+    const showing = JSON.stringify(
+      buildQuestBoardContainer([makeQuest()], 0, {
+        hiddenFor: null,
+        canToggleClaimed: true,
+        hideClaimed: false,
+      }).toJSON(),
+    );
+    expect(showing).not.toContain("Hiding claimed for");
+    expect(showing).toContain(HARIBOT_CUSTOM_IDS.boardToggleClaimed);
+    expect(showing).toContain("Hide Claimed Quests");
+
+    const emptyWithToggle = JSON.stringify(
+      buildQuestBoardContainer([], 0, {
+        hiddenFor: "Alice",
+        canToggleClaimed: true,
+        hideClaimed: true,
+      }).toJSON(),
+    );
+    expect(emptyWithToggle).toContain(HARIBOT_CUSTOM_IDS.boardToggleClaimed);
+    expect(emptyWithToggle).toContain("Show Claimed Quests");
+
+    const unlinked = JSON.stringify(
+      buildQuestBoardContainer([makeQuest()], 0, { hiddenFor: null }).toJSON(),
+    );
+    expect(unlinked).not.toContain("Hiding claimed for");
+    expect(unlinked).not.toContain(HARIBOT_CUSTOM_IDS.boardToggleClaimed);
   });
 
   test("buildCheckinContainer uses HARIBOT_CUSTOM_IDS.checkin", () => {

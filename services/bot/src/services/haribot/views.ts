@@ -37,6 +37,7 @@ export const HARIBOT_CUSTOM_IDS = {
   boardPagination: "quests",
   boardSelect: "quests_select",
   boardBack: "quests_back",
+  boardToggleClaimed: "quests_toggle_claimed",
   leaderboardPagination: "leaderboard",
   checkinPrefix: "quests_checkin",
   checkin: (entryId: string) => `quests_checkin:${entryId}`,
@@ -144,6 +145,19 @@ export function buildQuestDetailContainer(
     .addActionRowComponents(new ActionRowBuilder<ButtonBuilder>().addComponents(...buttons));
 }
 
+function buildClaimedToggleRow(
+  hideClaimed: boolean,
+  disabled = false,
+): ActionRowBuilder<ButtonBuilder> {
+  return new ActionRowBuilder<ButtonBuilder>().addComponents(
+    new ButtonBuilder()
+      .setCustomId(HARIBOT_CUSTOM_IDS.boardToggleClaimed)
+      .setLabel(hideClaimed ? "Show Claimed Quests" : "Hide Claimed Quests")
+      .setStyle(ButtonStyle.Secondary)
+      .setDisabled(disabled),
+  );
+}
+
 export function buildQuestBoardContainer(
   quests: HaribotQuest[],
   page: number,
@@ -151,6 +165,8 @@ export function buildQuestBoardContainer(
     guild?: string | null;
     difficulty?: string | null;
     hiddenFor?: string | null;
+    canToggleClaimed?: boolean;
+    hideClaimed?: boolean;
   },
   disabled = false,
 ): ContainerBuilder {
@@ -167,7 +183,16 @@ export function buildQuestBoardContainer(
 
   const header = `[**Haribot Quests**](${HARIBOT_QUESTS_URL})${filterSubtitle}`;
   if (slice.length === 0) {
-    return buildInfoContainer(header, "No active quests match your filters right now.");
+    const emptyContainer = buildInfoContainer(
+      header,
+      "No active quests match your filters right now.",
+    );
+    if (filters.canToggleClaimed) {
+      emptyContainer.addActionRowComponents(
+        buildClaimedToggleRow(Boolean(filters.hideClaimed), disabled),
+      );
+    }
+    return emptyContainer;
   }
 
   const listBody = slice
@@ -202,6 +227,12 @@ export function buildQuestBoardContainer(
   if (totalPages > 1) {
     container.addActionRowComponents(
       buildPaginationRow(HARIBOT_CUSTOM_IDS.boardPagination, safePage, totalPages, disabled),
+    );
+  }
+
+  if (filters.canToggleClaimed) {
+    container.addActionRowComponents(
+      buildClaimedToggleRow(Boolean(filters.hideClaimed), disabled),
     );
   }
 

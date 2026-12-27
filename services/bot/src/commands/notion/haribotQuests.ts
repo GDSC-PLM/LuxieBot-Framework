@@ -90,6 +90,7 @@ async function handleBoardSubcommand(
 ) {
   const guildFilter = interaction.options.getString("guild")?.trim() || null;
   const difficultyFilter = interaction.options.getString("difficulty")?.trim() || null;
+  const showClaimed = interaction.options.getBoolean("show_claimed") ?? false;
 
   const [allQuests, linkedAccount] = await Promise.all([
     fetchActiveQuests(notion),
@@ -103,35 +104,43 @@ async function handleBoardSubcommand(
     ? findProfileForNotionUser(await fetchLeaderboard(notion), linkedAccount.notion_user_id)
     : null;
 
-  const hiddenFor = linkedAccount
+  const canToggleClaimed = Boolean(linkedAccount);
+  const linkedDisplayName = linkedAccount
     ? linkedProfile?.name || linkedAccount.notion_name || interaction.user.displayName
     : null;
 
-  const boardFilters = {
-    guild: guildFilter,
-    difficulty: difficultyFilter,
-    hiddenFor,
-  };
+  let hideClaimed = canToggleClaimed && !showClaimed;
+  const getFilteredQuests = () =>
+    filterQuests(allQuests, {
+      guild: guildFilter,
+      difficulty: difficultyFilter,
+      notionUserId: hideClaimed ? (linkedAccount?.notion_user_id ?? null) : null,
+      profile: hideClaimed ? linkedProfile : null,
+    });
 
-  const filtered = filterQuests(allQuests, {
-    guild: guildFilter,
-    difficulty: difficultyFilter,
-    notionUserId: linkedAccount?.notion_user_id ?? null,
-    profile: linkedProfile,
-  });
-
-  const totalPages = getTotalPages(filtered.length, PAGE_SIZE);
+  let filtered = getFilteredQuests();
   let currentPage = 0;
   let selectedQuest: HaribotQuest | null = null;
 
   const render = (disabled: boolean) =>
     selectedQuest
       ? buildQuestDetailContainer(selectedQuest, true, disabled)
-      : buildQuestBoardContainer(filtered, currentPage, boardFilters, disabled);
+      : buildQuestBoardContainer(
+          filtered,
+          currentPage,
+          {
+            guild: guildFilter,
+            difficulty: difficultyFilter,
+            hiddenFor: hideClaimed ? linkedDisplayName : null,
+            canToggleClaimed,
+            hideClaimed,
+          },
+          disabled,
+        );
 
   return attachInteractiveView(interaction, {
     render,
-    interactive: filtered.length > 0,
+    interactive: filtered.length > 0 || canToggleClaimed,
     ownerOnlyMessage: "Only the user who ran `/quests` can interact with this board.",
     onAction: async (i) => {
       if (i.isStringSelectMenu() && i.customId === HARIBOT_CUSTOM_IDS.boardSelect) {
@@ -151,11 +160,19 @@ async function handleBoardSubcommand(
         return true;
       }
 
+      if (i.customId === HARIBOT_CUSTOM_IDS.boardToggleClaimed && canToggleClaimed) {
+        hideClaimed = !hideClaimed;
+        filtered = getFilteredQuests();
+        currentPage = 0;
+        selectedQuest = null;
+        return true;
+      }
+
       const nextPage = resolvePaginationPage(
         i.customId,
         HARIBOT_CUSTOM_IDS.boardPagination,
         currentPage,
-        totalPages,
+        getTotalPages(filtered.length, PAGE_SIZE),
       );
       if (nextPage === null) return false;
 
@@ -321,6 +338,12 @@ const command: ChatCommand = {
               { name: "Medium", value: "Medium" },
               { name: "Hard", value: "Hard" },
             ),
+        )
+        .addBooleanOption((opt) =>
+          opt
+            .setName("show_claimed")
+            .setDescription("Include quests you have already claimed")
+            .setRequired(false),
         ),
     )
     .addSubcommand((sub) =>
