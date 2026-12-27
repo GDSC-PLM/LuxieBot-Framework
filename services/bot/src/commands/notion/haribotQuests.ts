@@ -7,6 +7,7 @@ import {
 } from "discord.js";
 import type { Client as NotionClient } from "@notionhq/client";
 import type { ChatCommand } from "@/types/discord";
+import { getLinkedNotionAccount } from "@/services/NotionLinkService";
 import {
   fetchActiveQuests,
   fetchLeaderboard,
@@ -14,7 +15,7 @@ import {
   filterAndSortProfiles,
   filterExpiringQuests,
   filterQuests,
-  findMatchingProfile,
+  findProfileForNotionUser,
   findQuest,
   getUniqueGuilds,
   parseLeaderboardSort,
@@ -28,7 +29,6 @@ import {
   buildInvalidChannelContainer,
   buildLeaderboardContainer,
   buildNoDailyCheckinContainer,
-  buildProfileNotFoundContainer,
   buildQuestBoardContainer,
   buildQuestDetailContainer,
   buildQuestNotFoundContainer,
@@ -74,21 +74,13 @@ function filterAutocompleteChoices(
   );
 }
 
-function buildGuildChoices(items: Array<{ guilds: string[] }>, query: string): AutocompleteChoice[] {
+function buildGuildChoices(
+  items: Array<{ guilds: string[] }>,
+  query: string,
+): AutocompleteChoice[] {
   return filterAutocompleteChoices(
     getUniqueGuilds(items).map((guild) => ({ name: guild, value: guild })),
     query,
-  );
-}
-
-function getFallbackNames(interaction: ChatInputCommandInteraction): string[] {
-  const memberDisplayName =
-    interaction.member && "displayName" in interaction.member
-      ? interaction.member.displayName
-      : null;
-
-  return [memberDisplayName, interaction.user.globalName, interaction.user.username].filter(
-    (value): value is string => Boolean(value),
   );
 }
 
@@ -98,28 +90,34 @@ async function handleBoardSubcommand(
 ) {
   const guildFilter = interaction.options.getString("guild")?.trim() || null;
   const difficultyFilter = interaction.options.getString("difficulty")?.trim() || null;
-  const playerQuery = interaction.options.getString("player")?.trim() || null;
 
-  const [allQuests, profiles] = await Promise.all([
+  const [allQuests, linkedAccount] = await Promise.all([
     fetchActiveQuests(notion),
-    fetchLeaderboard(notion),
+    getLinkedNotionAccount(interaction.user.id).catch((error) => {
+      console.warn("Failed to look up linked Notion account for /quests board:", error);
+      return null;
+    }),
   ]);
 
-  const activeProfile = findMatchingProfile(profiles, playerQuery, getFallbackNames(interaction));
-  if (playerQuery && !activeProfile) {
-    return interaction.editReply(v2Payload(buildProfileNotFoundContainer(playerQuery)));
-  }
+  const linkedProfile = linkedAccount
+    ? findProfileForNotionUser(await fetchLeaderboard(notion), linkedAccount.notion_user_id)
+    : null;
+
+  const hiddenFor = linkedAccount
+    ? linkedProfile?.name || linkedAccount.notion_name || interaction.user.displayName
+    : null;
 
   const boardFilters = {
     guild: guildFilter,
     difficulty: difficultyFilter,
-    player: activeProfile?.name ?? null,
+    hiddenFor,
   };
 
   const filtered = filterQuests(allQuests, {
     guild: guildFilter,
     difficulty: difficultyFilter,
-    profile: activeProfile,
+    notionUserId: linkedAccount?.notion_user_id ?? null,
+    profile: linkedProfile,
   });
 
   const totalPages = getTotalPages(filtered.length, PAGE_SIZE);
@@ -264,19 +262,6 @@ const SUBCOMMANDS: Record<QuestSubcommand, SubcommandSpec> = {
     execute: handleBoardSubcommand,
     autocomplete: {
       guild: async (notion, query) => buildGuildChoices(await fetchActiveQuests(notion), query),
-      player: async (notion, query) => {
-        const normalized = query.toLowerCase();
-        const profiles = await fetchLeaderboard(notion);
-        return formatAutocompleteChoices(
-          profiles
-            .filter(
-              (profile) =>
-                profile.name.toLowerCase().includes(normalized) ||
-                profile.notionUserNames.some((name) => name.toLowerCase().includes(normalized)),
-            )
-            .map((profile) => ({ name: profile.name, value: profile.id })),
-        );
-      },
     },
   },
   details: {
@@ -284,7 +269,10 @@ const SUBCOMMANDS: Record<QuestSubcommand, SubcommandSpec> = {
     autocomplete: {
       quest: async (notion, query) =>
         filterAutocompleteChoices(
-          (await fetchActiveQuests(notion)).map((quest) => ({ name: quest.title, value: quest.id })),
+          (await fetchActiveQuests(notion)).map((quest) => ({
+            name: quest.title,
+            value: quest.id,
+          })),
           query,
         ),
     },
@@ -315,7 +303,7 @@ const command: ChatCommand = {
     .addSubcommand((sub) =>
       sub
         .setName("board")
-        .setDescription("Browse approved, unexpired Haribot Quests")
+        .setDescription("Browse active Haribot Quests")
         .addStringOption((opt) =>
           opt
             .setName("guild")
@@ -333,13 +321,6 @@ const command: ChatCommand = {
               { name: "Medium", value: "Medium" },
               { name: "Hard", value: "Hard" },
             ),
-        )
-        .addStringOption((opt) =>
-          opt
-            .setName("player")
-            .setDescription("Hide quests already claimed by this Notion user")
-            .setAutocomplete(true)
-            .setRequired(false),
         ),
     )
     .addSubcommand((sub) =>
@@ -430,7 +411,10 @@ const command: ChatCommand = {
     if (!spec) {
       return interaction.reply({
         ...v2Payload(
-          buildErrorContainer("## Unknown Subcommand", `Unknown \`/quests\` subcommand: \`${subcommand}\`.`),
+          buildErrorContainer(
+            "## Unknown Subcommand",
+            `Unknown \`/quests\` subcommand: \`${subcommand}\`.`,
+          ),
         ),
         flags: MessageFlags.IsComponentsV2 | MessageFlags.Ephemeral,
       });

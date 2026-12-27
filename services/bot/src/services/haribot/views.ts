@@ -150,7 +150,7 @@ export function buildQuestBoardContainer(
   filters: {
     guild?: string | null;
     difficulty?: string | null;
-    player?: string | null;
+    hiddenFor?: string | null;
   },
   disabled = false,
 ): ContainerBuilder {
@@ -162,15 +162,12 @@ export function buildQuestBoardContainer(
   const filterLabels: string[] = [];
   if (filters.guild) filterLabels.push(`Guild: **${filters.guild}**`);
   if (filters.difficulty) filterLabels.push(`Difficulty: **${filters.difficulty}**`);
-  if (filters.player) filterLabels.push(`Hiding claimed for **${filters.player}**`);
+  if (filters.hiddenFor) filterLabels.push(`Hiding claimed for **${filters.hiddenFor}**`);
   const filterSubtitle = filterLabels.length ? `\n*${filterLabels.join(" | ")}*` : "";
 
   const header = `[**Haribot Quests**](${HARIBOT_QUESTS_URL})${filterSubtitle}`;
   if (slice.length === 0) {
-    return buildInfoContainer(
-      header,
-      "No approved, unexpired quests match your filters right now.",
-    );
+    return buildInfoContainer(header, "No active quests match your filters right now.");
   }
 
   const listBody = slice
@@ -257,13 +254,15 @@ export function buildLeaderboardContainer(
   return container;
 }
 
-export function buildCheckinContainer(entry: DailyCheckinEntry, disabled = false): ContainerBuilder {
+export function buildCheckinContainer(
+  entry: DailyCheckinEntry,
+  disabled = false,
+): ContainerBuilder {
   const label = entry.checkedInCount === 1 ? "1 player" : `${entry.checkedInCount} players`;
 
   const container = buildInfoContainer(
-    "## Daily Check-in",
+    `## Daily Check-in (${entry.date})`,
     [
-      `📅 **Date:** \`${entry.date}\``,
       `🔋 **Reward:** **+${DAILY_CHECKIN_XP} XP**`,
       `👥 **Checked in today:** ${label}`,
       "",
@@ -306,17 +305,10 @@ export function buildRemindersContainer(
   );
 }
 
-export function buildProfileNotFoundContainer(playerQuery: string): ContainerBuilder {
-  return buildErrorContainer(
-    "## Profile Not Found",
-    `Could not find a Notion profile matching \`${playerQuery}\`.`,
-  );
-}
-
 export function buildQuestNotFoundContainer(query: string): ContainerBuilder {
   return buildErrorContainer(
     "## Quest Not Found",
-    `Could not find an approved, unexpired quest matching \`${query}\`. Try \`/quests board\` to browse active quests.`,
+    `Could not find an active quest matching \`${query}\`. Try \`/quests board\` to browse active quests.`,
   );
 }
 
@@ -328,10 +320,7 @@ export function buildRemindersPermissionErrorContainer(): ContainerBuilder {
 }
 
 export function buildInvalidChannelContainer(): ContainerBuilder {
-  return buildErrorContainer(
-    "## Invalid Channel",
-    "Please choose a text or announcement channel.",
-  );
+  return buildErrorContainer("## Invalid Channel", "Please choose a text or announcement channel.");
 }
 
 export function buildRemindersSummaryContainer(
@@ -342,7 +331,7 @@ export function buildRemindersSummaryContainer(
   const summary =
     count > 0
       ? `Posted reminders for **${count}** quest${count === 1 ? "" : "s"} expiring within **${withinDays}** day${withinDays === 1 ? "" : "s"} to <#${channelId}>.`
-      : `No approved quests are expiring within the next **${withinDays}** day${withinDays === 1 ? "" : "s"}.`;
+      : `No quests are expiring within the next **${withinDays}** day${withinDays === 1 ? "" : "s"}.`;
 
   return buildInfoContainer("## Quest Reminders", summary);
 }

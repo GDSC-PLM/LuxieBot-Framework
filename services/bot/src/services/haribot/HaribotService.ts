@@ -6,7 +6,6 @@ import {
   extractMultiSelect,
   extractNumber,
   extractPeopleIds,
-  extractPeopleNames,
   extractPersonName,
   extractRelationIds,
   extractText,
@@ -52,7 +51,6 @@ export interface HaribotProfile {
   mana: number;
   guilds: string[];
   notionUserIds: string[];
-  notionUserNames: string[];
   recentQuestIds: string[];
   url: string;
 }
@@ -67,6 +65,7 @@ export interface DailyCheckinEntry {
 export interface QuestBoardFilter {
   guild?: string | null;
   difficulty?: string | null;
+  notionUserId?: string | null;
   profile?: HaribotProfile | null;
 }
 
@@ -188,9 +187,6 @@ function parseProfilePage(page: PageObjectResponse): HaribotProfile {
   const notionUserIds = Array.from(
     new Set([...extractPeopleIds(personProp), ...extractPeopleIds(respondentProp)]),
   );
-  const notionUserNames = Array.from(
-    new Set([...extractPeopleNames(personProp), ...extractPeopleNames(respondentProp)]),
-  );
 
   return {
     id: page.id,
@@ -201,7 +197,6 @@ function parseProfilePage(page: PageObjectResponse): HaribotProfile {
     mana: extractNumber(findProperty(props, ["Mana"])) ?? 0,
     guilds: extractMultiSelect(findProperty(props, ["Guild", "Guilds"])),
     notionUserIds,
-    notionUserNames,
     recentQuestIds: extractRelationIds(
       findProperty(props, ["Recent Quest", "Recent Quests", "Claimed Quests"]),
     ),
@@ -246,6 +241,9 @@ export function filterQuests(quests: HaribotQuest[], filters: QuestBoardFilter):
       return false;
     }
     if (difficultyLower && quest.difficulty.toLowerCase() !== difficultyLower) {
+      return false;
+    }
+    if (filters.notionUserId && quest.claimedByIds.includes(filters.notionUserId)) {
       return false;
     }
     if (filters.profile && isQuestClaimedByProfile(quest, filters.profile)) {
@@ -295,32 +293,11 @@ export function getUniqueGuilds(items: Array<{ guilds: string[] }>): string[] {
   );
 }
 
-export function findMatchingProfile(
+export function findProfileForNotionUser(
   profiles: HaribotProfile[],
-  query: string | null,
-  fallbackNames: string[] = [],
+  notionUserId: string,
 ): HaribotProfile | null {
-  if (query) {
-    const q = query.toLowerCase();
-    return (
-      profiles.find((p) => p.id === query) ??
-      profiles.find((p) => p.name.toLowerCase() === q) ??
-      profiles.find((p) => p.notionUserNames.some((n) => n.toLowerCase() === q)) ??
-      profiles.find((p) => p.name.toLowerCase().includes(q)) ??
-      null
-    );
-  }
-
-  const candidates = fallbackNames.map((value) => value.trim().toLowerCase()).filter(Boolean);
-
-  for (const candidate of candidates) {
-    const match =
-      profiles.find((p) => p.name.toLowerCase() === candidate) ??
-      profiles.find((p) => p.notionUserNames.some((n) => n.toLowerCase() === candidate));
-    if (match) return match;
-  }
-
-  return null;
+  return profiles.find((profile) => profile.notionUserIds.includes(notionUserId)) ?? null;
 }
 
 export async function fetchActiveQuests(

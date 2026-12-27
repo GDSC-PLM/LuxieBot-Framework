@@ -4,7 +4,7 @@ import {
   filterAndSortProfiles,
   filterExpiringQuests,
   filterQuests,
-  findMatchingProfile,
+  findProfileForNotionUser,
   findQuest,
   getUniqueGuilds,
   performDailyCheckin,
@@ -15,6 +15,7 @@ import {
   HARIBOT_CUSTOM_IDS,
   buildCheckinContainer,
   buildLeaderboardContainer,
+  buildQuestBoardContainer,
 } from "@/services/haribot/views";
 import { resolvePaginationPage } from "@/utils/discordV2";
 
@@ -46,7 +47,6 @@ function makeProfile(overrides: Partial<HaribotProfile> = {}): HaribotProfile {
     mana: 5,
     guilds: ["Tech Guild"],
     notionUserIds: ["u-1"],
-    notionUserNames: ["Alice Notion"],
     recentQuestIds: [],
     url: "https://notion.so/p-1",
     ...overrides,
@@ -70,8 +70,29 @@ describe("HaribotService pure helpers", () => {
     ];
 
     expect(
-      filterQuests(quests, { guild: "tech guild", difficulty: "easy", profile }).map((q) => q.id),
+      filterQuests(quests, {
+        guild: "tech guild",
+        difficulty: "easy",
+        notionUserId: "u-1",
+        profile,
+      }).map((q) => q.id),
     ).toEqual(["q-ok"]);
+
+    expect(
+      filterQuests(quests, {
+        guild: "tech guild",
+        difficulty: "easy",
+        notionUserId: "u-1",
+        profile: null,
+      }).map((q) => q.id),
+    ).toEqual(["q-ok", "q-rel"]);
+
+    expect(
+      filterQuests(quests, {
+        guild: "tech guild",
+        difficulty: "easy",
+      }).map((q) => q.id),
+    ).toEqual(["q-ok", "q-rel", "q-person"]);
   });
 
   test("findQuest matches id, exact title, then substring", () => {
@@ -125,16 +146,14 @@ describe("HaribotService pure helpers", () => {
     ).toEqual(["c", "b", "a"]);
   });
 
-  test("findMatchingProfile resolves explicit query or fallbackNames", () => {
-    const alice = makeProfile({ id: "p-a", name: "Alice", notionUserNames: ["alice.n"] });
-    const bob = makeProfile({ id: "p-b", name: "Bob", notionUserNames: ["bobster"] });
+  test("findProfileForNotionUser resolves profile matching notionUserId", () => {
+    const alice = makeProfile({ id: "p-a", name: "Alice", notionUserIds: ["u-a"] });
+    const bob = makeProfile({ id: "p-b", name: "Bob", notionUserIds: ["u-b1", "u-b2"] });
     const profiles = [alice, bob];
 
-    expect(findMatchingProfile(profiles, "p-b")).toBe(bob);
-    expect(findMatchingProfile(profiles, "ALICE.N")).toBe(alice);
-    expect(findMatchingProfile(profiles, "ob")).toBe(bob);
-    expect(findMatchingProfile(profiles, null, ["Unknown", "  bobster "])).toBe(bob);
-    expect(findMatchingProfile(profiles, null, ["nobody"])).toBeNull();
+    expect(findProfileForNotionUser(profiles, "u-a")).toBe(alice);
+    expect(findProfileForNotionUser(profiles, "u-b2")).toBe(bob);
+    expect(findProfileForNotionUser(profiles, "u-missing")).toBeNull();
   });
 
   test("getUniqueGuilds deduplicates and sorts alphabetically", () => {
@@ -170,6 +189,14 @@ describe("discordV2 and Haribot views", () => {
     expect(json).toContain("[NoGuild](https://notion.so/p-1)**\\n");
     expect(json).not.toContain("[NoGuild](https://notion.so/p-1)** |");
     expect(json).toContain("[WithGuild](https://notion.so/p-1)** | Core");
+  });
+
+  test("buildQuestBoardContainer renders hiddenFor label when set and omits it when null", () => {
+    const withHidden = buildQuestBoardContainer([makeQuest()], 0, { hiddenFor: "Alice" });
+    const withoutHidden = buildQuestBoardContainer([makeQuest()], 0, { hiddenFor: null });
+
+    expect(JSON.stringify(withHidden.toJSON())).toContain("Hiding claimed for **Alice**");
+    expect(JSON.stringify(withoutHidden.toJSON())).not.toContain("Hiding claimed for");
   });
 
   test("buildCheckinContainer uses HARIBOT_CUSTOM_IDS.checkin", () => {
