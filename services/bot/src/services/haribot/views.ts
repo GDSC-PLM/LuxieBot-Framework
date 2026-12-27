@@ -537,7 +537,7 @@ export function buildBadgeCatalogContainer(
   if (options.profile) {
     metaParts.push(`you have 🔮 **${options.profile.mana.toLocaleString()} Mana**`);
   } else if (options.hasDuplicateProfiles) {
-    metaParts.push("Duplicate profiles found — contact a guildmaster");
+    metaParts.push("Duplicate profiles found, contact a guildmaster");
   }
   const subtitle = metaParts.length ? `\n*${metaParts.join(", ")}*` : "";
   const header = `[**Haribot Badges**](${HARIBOT_BADGES_URL})${subtitle}`;
@@ -867,7 +867,7 @@ export function buildShopCatalogContainer(
   if (options.profile) {
     metaParts.push(`you have 🪙 **${options.profile.gold.toLocaleString()} Gold**`);
   } else if (options.hasDuplicateProfiles) {
-    metaParts.push("Duplicate profiles found — contact a guildmaster");
+    metaParts.push("Duplicate profiles found, contact a guildmaster");
   }
   const subtitle = metaParts.length ? `\n*${metaParts.join(", ")}*` : "";
   const header = `[**Fundyboo Shop**](${HARIBOT_SHOP_URL})${subtitle}`;
@@ -905,14 +905,15 @@ export function buildShopCatalogContainer(
       }
 
       const stockSuffix = outOfStock
-        ? "\n🚫 Out of Stock"
+        ? "🚫 Out of Stock"
         : item.stock !== null
-          ? `\n📦 ${item.stock.toLocaleString()} left`
+          ? `📦 ${item.stock.toLocaleString()} left`
           : "";
       const boughtCount = item.boughtByIds.length;
       return [
         `${statusEmoji}**[${item.title}](${item.url})**`,
-        `-# **${formatShopCost(item)}**${stockSuffix}`,
+        `-# ${formatShopCost(item)}`,
+        `-# ${stockSuffix}`,
         `-# 👥 ${boughtCount} bought`,
       ].join("\n");
     })

@@ -344,12 +344,17 @@ function parseBadgePage(page: PageObjectResponse): HaribotBadge {
   };
 }
 
+function stripLeadingEmojis(text: string): string {
+  return text.replace(/^(?:[\p{Extended_Pictographic}\uFE0F\u200D]+\s*)+/u, "").trim();
+}
+
 function parseShopItemPage(page: PageObjectResponse): HaribotShopItem {
   const props = page.properties;
   const petAsset = extractFirstFileAsset(findProperty(props, ["Pet"]));
+  const title = stripLeadingEmojis(extractTitle(props, "Untitled Item")) || "Untitled Item";
   return {
     id: page.id,
-    title: extractTitle(props, "Untitled Item").slice(0, 100),
+    title: title.slice(0, 100),
     amountText: extractText(findProperty(props, ["Amount"])),
     deductible: extractNumber(findProperty(props, ["Deductible"])),
     stock: extractNumber(findProperty(props, ["Stock"])),

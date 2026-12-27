@@ -1491,13 +1491,13 @@ describe("Haribot Shop helpers and fetching", () => {
               makeShopPage("s-8000", "Totebag", 8000, null, ["Swags"], null, "https://example.com/tote-cover.png"),
               makeShopPage(
                 "s-2500",
-                "Fundyboo Companion",
+                "🐾 Fundyboo Companion",
                 2500,
                 null,
                 ["Companion", "Rare"],
                 { type: "file", file: { url: "https://files.notion.so/fundy.gif", expiry_time: expiry } },
               ),
-              makeShopPage("s-1000", "Notion Sticker", 1000, 10, ["Swags"]),
+              makeShopPage("s-1000", "🪙 Notion Sticker", 1000, 10, ["Swags"]),
             ],
           };
         },
@@ -1506,9 +1506,11 @@ describe("Haribot Shop helpers and fetching", () => {
 
     const items = await fetchAllShopItems(notion, true);
     expect(items.map((i) => i.id)).toEqual(["s-1000", "s-2500", "s-8000", "s-null-z"]);
+    expect(items[0]?.title).toBe("Notion Sticker");
     expect(items[0]?.stock).toBe(10);
     expect(items[1]).toMatchObject({
       id: "s-2500",
+      title: "Fundyboo Companion",
       itemTypes: ["Companion", "Rare"],
       requirements: ["Gold Required"],
       petUrl: "https://files.notion.so/fundy.gif",
