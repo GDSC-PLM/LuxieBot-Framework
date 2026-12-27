@@ -303,7 +303,7 @@ async def notion_oauth_callback(
 
     notion_user_id = notion_user["id"]
     notion_name = notion_user.get("name")
-    notion_email = (notion_user.get("person") or {}).get("email")
+    notion_email = (notion_user.get("person")).get("email")
 
     await _ensure_notion_indexes()
     await db_controller.upsert_notion_link(
@@ -316,7 +316,7 @@ async def notion_oauth_callback(
         verified=True,
     )
 
-    display_identity = notion_email or notion_name or notion_user_id
+    display_identity = notion_email
     return _html_page(
         "Notion Linked",
         "Notion account linked!",

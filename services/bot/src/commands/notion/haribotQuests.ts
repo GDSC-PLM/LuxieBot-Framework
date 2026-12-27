@@ -216,38 +216,6 @@ function extractTitle(properties: QuestProperties): string {
   return "Untitled Quest";
 }
 
-function isQuestApproved(properties: QuestProperties): boolean {
-  const approvalCheckbox = findProperty(properties, [
-    "Share on Discord",
-    "Discord Approved",
-    "Approved",
-    "Published",
-    "Active",
-  ]);
-  if (approvalCheckbox?.type === "checkbox") {
-    return approvalCheckbox.checkbox;
-  }
-
-  const statusProp = findProperty(properties, ["Status", "State"]);
-  if (statusProp?.type === "status" || statusProp?.type === "select") {
-    const status = extractText(statusProp).toLowerCase();
-    if (!status) return true;
-    const blocked = [
-      "draft",
-      "archived",
-      "canceled",
-      "cancelled",
-      "closed",
-      "expired",
-      "completed",
-      "done",
-    ];
-    if (blocked.includes(status)) return false;
-  }
-
-  return true;
-}
-
 function parseQuestPage(page: PageObjectResponse): HaribotQuest {
   const props = page.properties;
 
@@ -392,7 +360,6 @@ export async function fetchActiveQuests(
 
     for (const page of data.results) {
       if (!isFullPage(page)) continue;
-      if (!isQuestApproved(page.properties)) continue;
 
       const quest = parseQuestPage(page);
       if (quest.expiresAt && quest.expiresAt < today) continue;
