@@ -3,6 +3,8 @@ import {
   ButtonBuilder,
   ButtonStyle,
   ContainerBuilder,
+  MediaGalleryBuilder,
+  MediaGalleryItemBuilder,
   SeparatorBuilder,
   StringSelectMenuBuilder,
   StringSelectMenuOptionBuilder,
@@ -21,11 +23,16 @@ import { daysBetween, manilaDate, truncate } from "@/utils/format";
 import {
   DAILY_CHECKIN_URL,
   DAILY_CHECKIN_XP,
+  HARIBOT_BADGES_URL,
   HARIBOT_PROFILES_URL,
   HARIBOT_QUESTS_URL,
+  isBadgeClaimedByUser,
   isQuestExpired,
+  type BadgeClaimResult,
+  type BadgeViewMode,
   type DailyCheckinEntry,
   type DailyCheckinResult,
+  type HaribotBadge,
   type HaribotProfile,
   type HaribotQuest,
   type LeaderboardSort,
@@ -33,6 +40,7 @@ import {
 
 export const PAGE_SIZE = 5;
 export const LEADERBOARD_PAGE_SIZE = 10;
+export const BADGES_PAGE_SIZE = 5;
 
 export const HARIBOT_CUSTOM_IDS = {
   boardPagination: "quests",
@@ -43,6 +51,11 @@ export const HARIBOT_CUSTOM_IDS = {
   leaderboardPagination: "leaderboard",
   checkinPrefix: "quests_checkin",
   checkin: (entryId: string) => `quests_checkin:${entryId}`,
+  badgesPagination: "badges",
+  badgesSelect: "badges_select",
+  badgesBack: "badges_back",
+  badgesToggleView: "badges_toggle_view",
+  badgesClaim: "badges_claim",
 } as const;
 
 const DIFFICULTY_EMOJI: Record<string, string> = {
@@ -437,4 +450,349 @@ export function buildCheckinResultContainer(result: DailyCheckinResult): Contain
     ].join("\n"),
     SUCCESS_COLOR,
   );
+}
+
+export type BadgeClaimEligibility =
+  | "eligible"
+  | "claimed"
+  | "insufficient_mana"
+  | "unlinked"
+  | "profile_not_found"
+  | "duplicate_profiles"
+  | "invalid_cost";
+
+const BADGE_VIEW_LABELS: Record<BadgeViewMode, string> = {
+  available: "Available Badges",
+  claimed: "Claimed Badges",
+  all: "All Badges",
+};
+
+function formatBadgeCost(badge: Pick<HaribotBadge, "amountText" | "deductible">): string {
+  if (badge.deductible !== null) {
+    return `🔮 ${badge.deductible.toLocaleString()} Mana`;
+  }
+  return badge.amountText || "See Notion";
+}
+
+function isValidHttpUrl(url: string | null | undefined): url is string {
+  return Boolean(url && /^https?:\/\//i.test(url));
+}
+
+export function resolveBadgeClaimEligibility(
+  badge: HaribotBadge,
+  options: {
+    hasLinkedAccount: boolean;
+    profile?: HaribotProfile | null;
+    notionUserId?: string | null;
+    hasDuplicateProfiles?: boolean;
+  },
+): BadgeClaimEligibility {
+  if (!options.hasLinkedAccount) return "unlinked";
+  if (options.hasDuplicateProfiles) return "duplicate_profiles";
+  if (!options.profile) return "profile_not_found";
+  if (isBadgeClaimedByUser(badge, options.notionUserId, options.profile)) return "claimed";
+  if (badge.deductible === null || badge.deductible < 0) return "invalid_cost";
+  if (options.profile.mana < badge.deductible) return "insufficient_mana";
+  return "eligible";
+}
+
+function buildBadgeToggleRow(
+  mode: BadgeViewMode,
+  disabled = false,
+): ActionRowBuilder<ButtonBuilder> {
+  return new ActionRowBuilder<ButtonBuilder>().addComponents(
+    new ButtonBuilder()
+      .setCustomId(HARIBOT_CUSTOM_IDS.badgesToggleView)
+      .setLabel(mode === "claimed" ? "Show Available" : "Show Claimed")
+      .setStyle(ButtonStyle.Secondary)
+      .setDisabled(disabled),
+  );
+}
+
+export function buildBadgeCatalogContainer(
+  badges: HaribotBadge[],
+  page: number,
+  options: {
+    mode: BadgeViewMode;
+    linkedDisplayName?: string | null;
+    notionUserId?: string | null;
+    profile?: HaribotProfile | null;
+    hasDuplicateProfiles?: boolean;
+    canToggleView?: boolean;
+  },
+  disabled = false,
+): ContainerBuilder {
+  const totalPages = getTotalPages(badges.length, BADGES_PAGE_SIZE);
+  const safePage = Math.min(Math.max(0, page), totalPages - 1);
+  const slice = badges.slice(safePage * BADGES_PAGE_SIZE, (safePage + 1) * BADGES_PAGE_SIZE);
+
+  const metaParts: string[] = [`**${BADGE_VIEW_LABELS[options.mode]}**`];
+  if (options.linkedDisplayName) {
+    metaParts.push(`**${options.linkedDisplayName}**`);
+  }
+  if (options.profile) {
+    metaParts.push(`🔮 **${options.profile.mana.toLocaleString()} Mana**`);
+  } else if (options.hasDuplicateProfiles) {
+    metaParts.push("Duplicate profiles found — contact a guildmaster");
+  } else if (!options.linkedDisplayName) {
+    metaParts.push("Link Notion with `/login` to claim badges");
+  }
+  const header = `[**Haribot Badges**](${HARIBOT_BADGES_URL})\n*${metaParts.join(" | ")}*`;
+
+  const toggleRow = options.canToggleView ? buildBadgeToggleRow(options.mode, disabled) : null;
+
+  if (slice.length === 0) {
+    const emptyMessage =
+      options.mode === "available"
+        ? "You have claimed all available badges!"
+        : options.mode === "claimed"
+          ? "You haven't claimed any badges yet."
+          : "No badges are available right now.";
+    const emptyContainer = buildInfoContainer(header, emptyMessage);
+    if (toggleRow) {
+      emptyContainer.addActionRowComponents(toggleRow);
+    }
+    return emptyContainer;
+  }
+
+  const listBody = slice
+    .map((badge) => {
+      let statusTag = "";
+      if (options.profile && !options.hasDuplicateProfiles) {
+        if (isBadgeClaimedByUser(badge, options.notionUserId, options.profile)) {
+          statusTag = " — ✅ Claimed";
+        } else if (badge.deductible !== null && badge.deductible >= 0) {
+          const shortfall = badge.deductible - options.profile.mana;
+          statusTag =
+            shortfall <= 0
+              ? " — 🔓 Ready to claim"
+              : ` — 🔒 Need ${shortfall.toLocaleString()} more Mana`;
+        }
+      }
+
+      const claimedCount = badge.claimedByIds.length;
+      return [
+        `**[${badge.title}](${badge.url})**${statusTag}`,
+        `-# ${formatBadgeCost(badge)}`,
+        `-# 👥 ${claimedCount} claimed`,
+      ].join("\n");
+    })
+    .join("\n\n");
+
+  const container = buildInfoContainer(header, truncate(listBody, 3500));
+
+  const selectMenu = new StringSelectMenuBuilder()
+    .setCustomId(HARIBOT_CUSTOM_IDS.badgesSelect)
+    .setPlaceholder("Inspect a badge")
+    .setDisabled(disabled)
+    .addOptions(
+      slice.map((badge) =>
+        new StringSelectMenuOptionBuilder().setLabel(truncate(badge.title, 100)).setValue(badge.id),
+      ),
+    );
+
+  container.addActionRowComponents(
+    new ActionRowBuilder<StringSelectMenuBuilder>().addComponents(selectMenu),
+  );
+
+  if (totalPages > 1) {
+    container.addActionRowComponents(
+      buildPaginationRow(HARIBOT_CUSTOM_IDS.badgesPagination, safePage, totalPages, disabled),
+    );
+  }
+
+  if (toggleRow) {
+    container.addActionRowComponents(toggleRow);
+  }
+
+  return container;
+}
+
+export function buildBadgeDetailContainer(
+  badge: HaribotBadge,
+  options: {
+    artworkUrl?: string | null;
+    eligibility: BadgeClaimEligibility;
+    currentMana?: number | null;
+    includeBackButton?: boolean;
+  },
+  disabled = false,
+): ContainerBuilder {
+  const claimedCount = badge.claimedByIds.length;
+  const metaLines: string[] = [`🔮 **Cost:** ${formatBadgeCost(badge)}`];
+  if (badge.requirements.length > 0) {
+    metaLines.push(`📋 **Requirements:** ${badge.requirements.join(", ")}`);
+  }
+  metaLines.push(`👥 **Claimed by:** ${claimedCount} player${claimedCount === 1 ? "" : "s"}`);
+
+  switch (options.eligibility) {
+    case "eligible": {
+      const currentMana = options.currentMana ?? 0;
+      const afterMana = badge.deductible !== null ? currentMana - badge.deductible : currentMana;
+      metaLines.push(
+        `🔓 **Status:** Ready to claim (Your Mana: \`${currentMana.toLocaleString()}\` → \`${afterMana.toLocaleString()}\`)`,
+      );
+      break;
+    }
+    case "claimed":
+      metaLines.push("✅ **Status:** You have already claimed this badge.");
+      break;
+    case "insufficient_mana": {
+      const currentMana = options.currentMana ?? 0;
+      const required = badge.deductible ?? 0;
+      const shortfall = Math.max(0, required - currentMana);
+      metaLines.push(
+        `🔒 **Status:** Insufficient Mana (have \`${currentMana.toLocaleString()}\`, need \`${shortfall.toLocaleString()}\` more).`,
+      );
+      break;
+    }
+    case "unlinked":
+      metaLines.push("ℹ️ **Status:** Run `/login` to link your Notion account and claim badges.");
+      break;
+    case "profile_not_found":
+      metaLines.push(
+        `⚠️ **Status:** No matching row found in [Haribot Quests Profiles](${HARIBOT_PROFILES_URL}).`,
+      );
+      break;
+    case "duplicate_profiles":
+      metaLines.push(
+        "⚠️ **Status:** Duplicate profiles found for your Notion account. Contact a guildmaster before claiming.",
+      );
+      break;
+    case "invalid_cost":
+      metaLines.push("⚠️ **Status:** This badge has an invalid Mana cost in Notion.");
+      break;
+  }
+
+  const buttons: ButtonBuilder[] = [];
+  if (options.includeBackButton) {
+    buttons.push(
+      new ButtonBuilder()
+        .setCustomId(HARIBOT_CUSTOM_IDS.badgesBack)
+        .setLabel("◀")
+        .setStyle(ButtonStyle.Secondary)
+        .setDisabled(disabled),
+    );
+  }
+
+  if (options.eligibility === "eligible") {
+    buttons.push(
+      new ButtonBuilder()
+        .setCustomId(HARIBOT_CUSTOM_IDS.badgesClaim)
+        .setLabel("Claim Badge")
+        .setStyle(ButtonStyle.Success)
+        .setDisabled(disabled),
+    );
+  } else if (options.eligibility === "claimed") {
+    buttons.push(
+      new ButtonBuilder()
+        .setCustomId(HARIBOT_CUSTOM_IDS.badgesClaim)
+        .setLabel("Claimed")
+        .setStyle(ButtonStyle.Secondary)
+        .setDisabled(true),
+    );
+  } else if (options.eligibility === "insufficient_mana") {
+    buttons.push(
+      new ButtonBuilder()
+        .setCustomId(HARIBOT_CUSTOM_IDS.badgesClaim)
+        .setLabel("Insufficient Mana")
+        .setStyle(ButtonStyle.Secondary)
+        .setDisabled(true),
+    );
+  }
+
+  buttons.push(new ButtonBuilder().setLabel("Notion").setStyle(ButtonStyle.Link).setURL(badge.url));
+
+  const container = new ContainerBuilder()
+    .setAccentColor(options.eligibility === "claimed" ? SUCCESS_COLOR : ACCENT_COLOR)
+    .addTextDisplayComponents(new TextDisplayBuilder().setContent(`## ${badge.title}`));
+
+  if (isValidHttpUrl(options.artworkUrl)) {
+    container.addMediaGalleryComponents(
+      new MediaGalleryBuilder().addItems(
+        new MediaGalleryItemBuilder()
+          .setURL(options.artworkUrl)
+          .setDescription(truncate(badge.title, 100)),
+      ),
+    );
+  }
+
+  container
+    .addSeparatorComponents(new SeparatorBuilder().setDivider(true))
+    .addTextDisplayComponents(new TextDisplayBuilder().setContent(metaLines.join("\n")))
+    .addActionRowComponents(new ActionRowBuilder<ButtonBuilder>().addComponents(...buttons));
+
+  return container;
+}
+
+export function buildBadgeClaimResultContainer(
+  result: BadgeClaimResult,
+  options?: { discordUserId?: string; artworkUrl?: string | null },
+): ContainerBuilder {
+  switch (result.status) {
+    case "profile_not_found":
+      return buildErrorContainer(
+        "## Haribot Profile Not Found",
+        `Your linked Notion account doesn't have a matching row in [Haribot Quests Profiles](${HARIBOT_PROFILES_URL}).`,
+      );
+    case "duplicate_profiles":
+      return buildErrorContainer(
+        "## Duplicate Haribot Profiles Found",
+        `Found **${result.count}** profiles linked to your Notion account. Please contact a guildmaster to resolve duplicate profiles before claiming badges.`,
+      );
+    case "already_claimed":
+      return buildInfoContainer(
+        "## Already Claimed",
+        `**${result.profileName}** has already claimed **[${result.badge.title}](${result.badge.url})**.`,
+        REMINDER_COLOR,
+      );
+    case "insufficient_mana": {
+      const shortfall = Math.max(0, result.requiredMana - result.currentMana);
+      return buildErrorContainer(
+        "## Insufficient Mana",
+        [
+          `**${result.profileName}** does not have enough Mana to claim **[${result.badge.title}](${result.badge.url})**.`,
+          `🔮 **Required:** \`${result.requiredMana.toLocaleString()}\` Mana`,
+          `🔮 **Current:** \`${result.currentMana.toLocaleString()}\` Mana (need \`${shortfall.toLocaleString()}\` more)`,
+        ].join("\n"),
+      );
+    }
+    case "invalid_cost":
+      return buildErrorContainer(
+        "## Badge Unavailable",
+        `**[${result.badge.title}](${result.badge.url})** has an invalid Mana cost configured in Notion. Please contact a guildmaster.`,
+      );
+    case "ok": {
+      const claimant = options?.discordUserId
+        ? `<@${options.discordUserId}> (**${result.profileName}**)`
+        : `**${result.profileName}**`;
+      const container = new ContainerBuilder()
+        .setAccentColor(SUCCESS_COLOR)
+        .addTextDisplayComponents(new TextDisplayBuilder().setContent("## 🏅 Badge Claimed!"));
+
+      if (isValidHttpUrl(options?.artworkUrl)) {
+        container.addMediaGalleryComponents(
+          new MediaGalleryBuilder().addItems(
+            new MediaGalleryItemBuilder()
+              .setURL(options.artworkUrl)
+              .setDescription(truncate(result.badge.title, 100)),
+          ),
+        );
+      }
+
+      container
+        .addSeparatorComponents(new SeparatorBuilder().setDivider(true))
+        .addTextDisplayComponents(
+          new TextDisplayBuilder().setContent(
+            [
+              `${claimant} claimed **[${result.badge.title}](${result.badge.url})**!`,
+              `🔮 **Mana Spent:** -${result.deductedMana.toLocaleString()} Mana`,
+              `🔮 **Remaining Mana:** \`${result.previousMana.toLocaleString()}\` → \`${result.remainingMana.toLocaleString()}\``,
+            ].join("\n"),
+          ),
+        );
+
+      return container;
+    }
+  }
 }

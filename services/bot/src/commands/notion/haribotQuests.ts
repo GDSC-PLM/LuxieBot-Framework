@@ -10,24 +10,36 @@ import type { ChatCommand } from "@/types/discord";
 import { getLinkedNotionAccount } from "@/services/NotionLinkService";
 import {
   fetchActiveQuests,
+  fetchAllBadges,
   fetchAllQuests,
+  fetchBadgeArtworkUrl,
   fetchLeaderboard,
   fetchProfileForNotionUser,
+  fetchProfilesForNotionUser,
   fetchTodayCheckin,
   filterAndSortProfiles,
+  filterBadges,
   filterExpiringQuests,
   filterQuests,
   findProfileForNotionUser,
   findQuest,
   getUniqueGuilds,
   hasUserCheckedIn,
+  parseBadgeViewMode,
   parseLeaderboardSort,
+  performBadgeClaim,
+  type HaribotBadge,
+  type HaribotProfile,
   type HaribotQuest,
 } from "@/services/haribot/HaribotService";
 import {
+  BADGES_PAGE_SIZE,
   HARIBOT_CUSTOM_IDS,
   LEADERBOARD_PAGE_SIZE,
   PAGE_SIZE,
+  buildBadgeCatalogContainer,
+  buildBadgeClaimResultContainer,
+  buildBadgeDetailContainer,
   buildCheckinContainer,
   buildCheckinResultContainer,
   buildInvalidChannelContainer,
@@ -39,6 +51,7 @@ import {
   buildRemindersContainer,
   buildRemindersPermissionErrorContainer,
   buildRemindersSummaryContainer,
+  resolveBadgeClaimEligibility,
 } from "@/services/haribot/views";
 import {
   attachInteractiveView,
@@ -49,11 +62,12 @@ import {
   getTotalPages,
   resolvePaginationPage,
   v2Payload,
+  v2Update,
 } from "@/utils/discordV2";
 import { manilaDate, truncate } from "@/utils/format";
 
 type AutocompleteChoice = { name: string; value: string };
-type QuestSubcommand = "board" | "details" | "reminders" | "leaderboard" | "checkin";
+type QuestSubcommand = "board" | "details" | "reminders" | "leaderboard" | "checkin" | "badges";
 
 interface SubcommandSpec {
   ephemeral?: boolean;
@@ -316,6 +330,205 @@ async function handleCheckinSubcommand(
   return interaction.editReply(v2Payload(buildCheckinContainer(entry)));
 }
 
+async function handleBadgesSubcommand(
+  interaction: ChatInputCommandInteraction,
+  notion: NotionClient,
+) {
+  let [allBadges, linkedAccount] = await Promise.all([
+    fetchAllBadges(notion),
+    getLinkedNotionAccount(interaction.user.id).catch((error) => {
+      console.warn("Failed to look up linked Notion account for /quests badges:", error);
+      return null;
+    }),
+  ]);
+
+  let hasDuplicateProfiles = false;
+  let linkedProfile: HaribotProfile | null = null;
+  if (linkedAccount) {
+    const matchingProfiles = await fetchProfilesForNotionUser(notion, linkedAccount.notion_user_id);
+    hasDuplicateProfiles = matchingProfiles.length > 1;
+    linkedProfile = matchingProfiles.length === 1 ? matchingProfiles[0]! : null;
+  }
+
+  const canToggleView = Boolean(linkedAccount) && !hasDuplicateProfiles;
+  const linkedDisplayName = linkedAccount
+    ? linkedProfile?.name || linkedAccount.notion_name || interaction.user.displayName
+    : null;
+
+  let mode = parseBadgeViewMode(interaction.options.getString("view"), canToggleView);
+  const getFilteredBadges = () =>
+    filterBadges(allBadges, {
+      mode,
+      notionUserId: linkedAccount?.notion_user_id ?? null,
+      profile: linkedProfile,
+    });
+
+  let filtered = getFilteredBadges();
+  let currentPage = 0;
+  let selectedBadge: HaribotBadge | null = null;
+  let selectedArtworkUrl: string | null = null;
+  let isBusy = false;
+
+  const clampPage = () => {
+    const maxPage = Math.max(0, getTotalPages(filtered.length, BADGES_PAGE_SIZE) - 1);
+    currentPage = Math.min(currentPage, maxPage);
+  };
+
+  const render = (disabled: boolean) => {
+    if (selectedBadge) {
+      const eligibility = resolveBadgeClaimEligibility(selectedBadge, {
+        hasLinkedAccount: Boolean(linkedAccount),
+        profile: linkedProfile,
+        notionUserId: linkedAccount?.notion_user_id ?? null,
+        hasDuplicateProfiles,
+      });
+      return buildBadgeDetailContainer(
+        selectedBadge,
+        {
+          artworkUrl: selectedArtworkUrl,
+          eligibility,
+          currentMana: linkedProfile?.mana ?? null,
+          includeBackButton: true,
+        },
+        disabled,
+      );
+    }
+
+    return buildBadgeCatalogContainer(
+      filtered,
+      currentPage,
+      {
+        mode,
+        linkedDisplayName,
+        notionUserId: linkedAccount?.notion_user_id ?? null,
+        profile: linkedProfile,
+        hasDuplicateProfiles,
+        canToggleView,
+      },
+      disabled,
+    );
+  };
+
+  return attachInteractiveView(interaction, {
+    render,
+    interactive: true,
+    ownerOnlyMessage: "Only the user who ran `/quests badges` can interact with this menu.",
+    onAction: async (i) => {
+      if (i.isStringSelectMenu() && i.customId === HARIBOT_CUSTOM_IDS.badgesSelect) {
+        const badge = filtered.find((b) => b.id === i.values[0]);
+        if (!badge) {
+          await i.deferUpdate();
+          return false;
+        }
+        await i.deferUpdate();
+        selectedArtworkUrl = await fetchBadgeArtworkUrl(notion, badge);
+        selectedBadge = badge;
+        await i.editReply(v2Update(render(false)));
+        return false;
+      }
+
+      if (!i.isButton()) return false;
+
+      if (i.customId === HARIBOT_CUSTOM_IDS.badgesBack) {
+        selectedBadge = null;
+        selectedArtworkUrl = null;
+        return true;
+      }
+
+      if (i.customId === HARIBOT_CUSTOM_IDS.badgesToggleView && canToggleView) {
+        mode = mode === "claimed" ? "available" : "claimed";
+        filtered = getFilteredBadges();
+        currentPage = 0;
+        selectedBadge = null;
+        selectedArtworkUrl = null;
+        return true;
+      }
+
+      if (i.customId === HARIBOT_CUSTOM_IDS.badgesClaim) {
+        if (!selectedBadge || !linkedAccount || isBusy) {
+          await i.deferUpdate();
+          return false;
+        }
+
+        isBusy = true;
+        await i.deferUpdate();
+        try {
+          const result = await performBadgeClaim(
+            notion,
+            selectedBadge.id,
+            linkedAccount.notion_user_id,
+            interaction.user.displayName,
+          );
+
+          if (result.status === "ok") {
+            allBadges = allBadges.map((b) => (b.id === result.badge.id ? result.badge : b));
+            if (linkedProfile) {
+              linkedProfile = {
+                ...linkedProfile,
+                mana: result.remainingMana,
+                badgeIds: Array.from(new Set([...linkedProfile.badgeIds, result.badge.id])),
+              };
+            }
+            selectedBadge = result.badge;
+            filtered = getFilteredBadges();
+            clampPage();
+
+            await i.editReply(v2Update(render(false)));
+            await i.followUp(
+              v2Payload(
+                buildBadgeClaimResultContainer(result, {
+                  discordUserId: i.user.id,
+                  artworkUrl: selectedArtworkUrl,
+                }),
+              ),
+            );
+          } else {
+            if (result.status === "already_claimed") {
+              allBadges = allBadges.map((b) => (b.id === result.badge.id ? result.badge : b));
+              selectedBadge = result.badge;
+            } else if (result.status === "insufficient_mana" && linkedProfile) {
+              linkedProfile = { ...linkedProfile, mana: result.currentMana };
+            } else if (result.status === "duplicate_profiles") {
+              hasDuplicateProfiles = true;
+              linkedProfile = null;
+            }
+            filtered = getFilteredBadges();
+            clampPage();
+
+            await i.editReply(v2Update(render(false)));
+            await i.followUp({
+              ...v2Payload(buildBadgeClaimResultContainer(result)),
+              flags: MessageFlags.IsComponentsV2 | MessageFlags.Ephemeral,
+            });
+          }
+        } catch (error) {
+          console.error("Failed to process /quests badges claim:", error);
+          await i
+            .followUp({
+              ...v2Payload(buildNotionErrorContainer(error, "## Badge Claim Failed")),
+              flags: MessageFlags.IsComponentsV2 | MessageFlags.Ephemeral,
+            })
+            .catch(() => {});
+        } finally {
+          isBusy = false;
+        }
+        return false;
+      }
+
+      const nextPage = resolvePaginationPage(
+        i.customId,
+        HARIBOT_CUSTOM_IDS.badgesPagination,
+        currentPage,
+        getTotalPages(filtered.length, BADGES_PAGE_SIZE),
+      );
+      if (nextPage === null) return false;
+
+      currentPage = nextPage;
+      return true;
+    },
+  });
+}
+
 const SUBCOMMANDS: Record<QuestSubcommand, SubcommandSpec> = {
   board: {
     execute: handleBoardSubcommand,
@@ -349,11 +562,14 @@ const SUBCOMMANDS: Record<QuestSubcommand, SubcommandSpec> = {
   checkin: {
     execute: handleCheckinSubcommand,
   },
+  badges: {
+    execute: handleBadgesSubcommand,
+  },
 };
 
 const command: ChatCommand = {
   tag: "notion",
-  usage: "/quests [board|details|reminders|leaderboard|checkin]",
+  usage: "/quests [board|details|reminders|leaderboard|checkin|badges]",
   data: new SlashCommandBuilder()
     .setName("quests")
     .setDescription(
@@ -448,6 +664,22 @@ const command: ChatCommand = {
     )
     .addSubcommand((sub) =>
       sub.setName("checkin").setDescription("View today's Haribot Daily Check-in and claim +10 XP"),
+    )
+    .addSubcommand((sub) =>
+      sub
+        .setName("badges")
+        .setDescription("Browse Haribot Rewards / Badges and claim badges with Mana")
+        .addStringOption((opt) =>
+          opt
+            .setName("view")
+            .setDescription("Filter badges by claim status")
+            .setRequired(false)
+            .addChoices(
+              { name: "Available", value: "available" },
+              { name: "Claimed", value: "claimed" },
+              { name: "All", value: "all" },
+            ),
+        ),
     ),
 
   async autocomplete(interaction) {

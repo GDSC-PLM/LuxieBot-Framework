@@ -1,5 +1,8 @@
-import { isFullPage, type Client as NotionClient } from "@notionhq/client";
-import type { PageObjectResponse } from "@notionhq/client/build/src/api-endpoints";
+import { isFullBlock, isFullPage, type Client as NotionClient } from "@notionhq/client";
+import type {
+  PageObjectResponse,
+  UpdatePageParameters,
+} from "@notionhq/client/build/src/api-endpoints";
 import { addDays, manilaDate, truncate } from "@/utils/format";
 import {
   createTtlCache,
@@ -18,14 +21,19 @@ import {
 export const HARIBOT_QUESTS_URL = "https://app.notion.com/p/27bc5d8d20d0806da65fd901b24804d7";
 export const HARIBOT_PROFILES_URL = "https://app.notion.com/p/27bc5d8d20d080239921fb9805c3fe88";
 export const DAILY_CHECKIN_URL = "https://app.notion.com/p/390c5d8d20d08010941bee8d607a8908";
+export const HARIBOT_BADGES_URL = "https://www.notion.so/27bc5d8d20d0809dafaff2c30a923272";
 export const DAILY_CHECKIN_XP = 10;
 
 const HARIBOT_QUESTS_DATA_SOURCE_ID = "27bc5d8d-20d0-808a-8c85-000b7c543c81";
 const HARIBOT_PROFILES_DATA_SOURCE_ID = "27bc5d8d-20d0-8005-bf88-000b02430521";
 const DAILY_CHECKIN_DATA_SOURCE_ID = "390c5d8d-20d0-80d6-b389-000bfdab88e1";
+const HARIBOT_BADGES_DATA_SOURCE_ID = "27bc5d8d-20d0-808b-a1a9-000b9a6459dd";
 const PROFILE_DAILY_CHECKIN_FALLBACK = "Daily Check in\u00a0";
+const PROFILE_BADGES_PROPERTY = "Rewards / Badges";
 
 const CACHE_TTL_MS = 30_000;
+const ARTWORK_CACHE_TTL_MS = 5 * 60_000;
+const ARTWORK_EXPIRY_BUFFER_MS = 60_000;
 
 export interface HaribotQuest {
   id: string;
@@ -53,8 +61,43 @@ export interface HaribotProfile {
   notionUserIds: string[];
   recentQuestIds: string[];
   dailyCheckinIds: string[];
+  badgeIds: string[];
   url: string;
 }
+
+export interface HaribotBadge {
+  id: string;
+  title: string;
+  amountText: string | null;
+  deductible: number | null;
+  requirements: string[];
+  claimedByIds: string[];
+  coverUrl: string | null;
+  url: string;
+}
+
+export type BadgeViewMode = "available" | "claimed" | "all";
+
+export type BadgeClaimResult =
+  | {
+      status: "ok";
+      badge: HaribotBadge;
+      profileName: string;
+      previousMana: number;
+      deductedMana: number;
+      remainingMana: number;
+    }
+  | { status: "already_claimed"; badge: HaribotBadge; profileName: string }
+  | {
+      status: "insufficient_mana";
+      badge: HaribotBadge;
+      profileName: string;
+      currentMana: number;
+      requiredMana: number;
+    }
+  | { status: "profile_not_found" }
+  | { status: "duplicate_profiles"; count: number }
+  | { status: "invalid_cost"; badge: HaribotBadge };
 
 export interface DailyCheckinEntry {
   id: string;
@@ -89,24 +132,48 @@ export type DailyCheckinResult =
 
 const questsCache = createTtlCache<HaribotQuest[]>(CACHE_TTL_MS);
 const leaderboardCache = createTtlCache<HaribotProfile[]>(CACHE_TTL_MS);
+const badgesCache = createTtlCache<HaribotBadge[]>(CACHE_TTL_MS);
+const badgeArtworkCache = new Map<string, { url: string | null; expiresAt: number }>();
 const checkinLocks = new Map<string, Promise<void>>();
+const badgeClaimLocks = new Map<string, Promise<void>>();
 
-function withCheckinLock<T>(entryId: string, fn: () => Promise<T>): Promise<T> {
-  const previous = checkinLocks.get(entryId) ?? Promise.resolve();
+function withLock<T>(
+  locks: Map<string, Promise<void>>,
+  key: string,
+  fn: () => Promise<T>,
+): Promise<T> {
+  const previous = locks.get(key) ?? Promise.resolve();
   const result = previous.then(fn, fn);
   const tail = result.then(
     () => undefined,
     () => undefined,
   );
 
-  checkinLocks.set(entryId, tail);
+  locks.set(key, tail);
   void tail.finally(() => {
-    if (checkinLocks.get(entryId) === tail) {
-      checkinLocks.delete(entryId);
+    if (locks.get(key) === tail) {
+      locks.delete(key);
     }
   });
 
   return result;
+}
+
+function withLocks<T>(
+  locks: Map<string, Promise<void>>,
+  keys: string[],
+  fn: () => Promise<T>,
+): Promise<T> {
+  const sortedUnique = Array.from(new Set(keys)).sort();
+  const acquire = (index: number): Promise<T> => {
+    if (index >= sortedUnique.length) return fn();
+    return withLock(locks, sortedUnique[index]!, () => acquire(index + 1));
+  };
+  return acquire(0);
+}
+
+function withCheckinLock<T>(entryId: string, fn: () => Promise<T>): Promise<T> {
+  return withLock(checkinLocks, entryId, fn);
 }
 
 export function parseLeaderboardSort(value: string | null): LeaderboardSort {
@@ -204,6 +271,28 @@ function parseProfilePage(page: PageObjectResponse): HaribotProfile {
       findProperty(props, ["Recent Quest", "Recent Quests", "Claimed Quests"]),
     ),
     dailyCheckinIds: extractRelationIds(findProperty(props, ["Daily Check in"])),
+    badgeIds: extractRelationIds(findProperty(props, ["Rewards / Badges"])),
+    url: page.url,
+  };
+}
+
+function extractPageCoverUrl(page: PageObjectResponse): string | null {
+  if (!page.cover) return null;
+  if (page.cover.type === "external") return page.cover.external.url || null;
+  if (page.cover.type === "file") return page.cover.file.url || null;
+  return null;
+}
+
+function parseBadgePage(page: PageObjectResponse): HaribotBadge {
+  const props = page.properties;
+  return {
+    id: page.id,
+    title: extractTitle(props, "Untitled Badge").slice(0, 100),
+    amountText: extractText(findProperty(props, ["Amount"])) || null,
+    deductible: extractNumber(findProperty(props, ["Deductible"])),
+    requirements: extractMultiSelect(findProperty(props, ["Requirements"])),
+    claimedByIds: extractPeopleIds(findProperty(props, ["Claimed by:"])),
+    coverUrl: extractPageCoverUrl(page),
     url: page.url,
   };
 }
@@ -350,6 +439,41 @@ export function hasUserCheckedIn(
   return profile.dailyCheckinIds.includes(entry.id);
 }
 
+export function parseBadgeViewMode(
+  value: string | null,
+  hasLinkedAccount: boolean,
+): BadgeViewMode {
+  if (!hasLinkedAccount) return "all";
+  if (value === "available" || value === "claimed" || value === "all") return value;
+  return "available";
+}
+
+export function isBadgeClaimedByUser(
+  badge: HaribotBadge,
+  notionUserId?: string | null,
+  profile?: HaribotProfile | null,
+): boolean {
+  if (notionUserId && badge.claimedByIds.includes(notionUserId)) return true;
+  if (!profile) return false;
+  if (profile.badgeIds.includes(badge.id)) return true;
+  return badge.claimedByIds.some((id) => profile.notionUserIds.includes(id));
+}
+
+export function filterBadges(
+  badges: HaribotBadge[],
+  options: {
+    mode: BadgeViewMode;
+    notionUserId?: string | null;
+    profile?: HaribotProfile | null;
+  },
+): HaribotBadge[] {
+  if (options.mode === "all") return badges;
+  return badges.filter((badge) => {
+    const claimed = isBadgeClaimedByUser(badge, options.notionUserId, options.profile);
+    return options.mode === "claimed" ? claimed : !claimed;
+  });
+}
+
 export async function fetchAllQuests(
   notion: NotionClient,
   bypassCache = false,
@@ -420,10 +544,10 @@ export async function fetchTodayCheckin(
   return null;
 }
 
-async function findProfileByNotionUserId(
+async function findProfilesByNotionUserId(
   notion: NotionClient,
   notionUserId: string,
-): Promise<PageObjectResponse | null> {
+): Promise<PageObjectResponse[]> {
   const data = await notion.dataSources.query({
     data_source_id: HARIBOT_PROFILES_DATA_SOURCE_ID,
     page_size: 5,
@@ -433,11 +557,28 @@ async function findProfileByNotionUserId(
     },
   });
 
+  const pages: PageObjectResponse[] = [];
   for (const page of data.results) {
-    if (isFullPage(page)) return page;
+    if (isFullPage(page)) pages.push(page);
   }
 
-  return null;
+  return pages;
+}
+
+async function findProfileByNotionUserId(
+  notion: NotionClient,
+  notionUserId: string,
+): Promise<PageObjectResponse | null> {
+  const pages = await findProfilesByNotionUserId(notion, notionUserId);
+  return pages[0] ?? null;
+}
+
+export async function fetchProfilesForNotionUser(
+  notion: NotionClient,
+  notionUserId: string,
+): Promise<HaribotProfile[]> {
+  const pages = await findProfilesByNotionUserId(notion, notionUserId);
+  return pages.map(parseProfilePage);
 }
 
 export async function fetchProfileForNotionUser(
@@ -446,6 +587,206 @@ export async function fetchProfileForNotionUser(
 ): Promise<HaribotProfile | null> {
   const page = await findProfileByNotionUserId(notion, notionUserId);
   return page ? parseProfilePage(page) : null;
+}
+
+export async function fetchAllBadges(
+  notion: NotionClient,
+  bypassCache = false,
+): Promise<HaribotBadge[]> {
+  if (!bypassCache) {
+    const cached = badgesCache.get();
+    if (cached) return cached;
+  }
+
+  const pages = await queryAllPages(notion, HARIBOT_BADGES_DATA_SOURCE_ID);
+  const badges = pages.map(parseBadgePage).sort((a, b) => {
+    if (a.deductible !== null && b.deductible !== null && a.deductible !== b.deductible) {
+      return a.deductible - b.deductible;
+    }
+    if (a.deductible !== null) return -1;
+    if (b.deductible !== null) return 1;
+    return a.title.localeCompare(b.title);
+  });
+
+  badgesCache.set(badges);
+  return badges;
+}
+
+export async function fetchBadgeArtworkUrl(
+  notion: NotionClient,
+  badge: Pick<HaribotBadge, "id" | "coverUrl">,
+  bypassCache = false,
+): Promise<string | null> {
+  const now = Date.now();
+  if (!bypassCache) {
+    const cached = badgeArtworkCache.get(badge.id);
+    if (cached && cached.expiresAt > now) {
+      return cached.url;
+    }
+  }
+
+  try {
+    const response = await notion.blocks.children.list({
+      block_id: badge.id,
+      page_size: 20,
+    });
+
+    for (const block of response.results) {
+      if (!isFullBlock(block) || block.type !== "image") continue;
+
+      if (block.image.type === "external") {
+        const url = block.image.external.url || null;
+        badgeArtworkCache.set(badge.id, { url, expiresAt: now + ARTWORK_CACHE_TTL_MS });
+        return url;
+      }
+
+      if (block.image.type === "file") {
+        const url = block.image.file.url || null;
+        const expiryMs = block.image.file.expiry_time
+          ? Date.parse(block.image.file.expiry_time)
+          : Number.NaN;
+        const expiresAt = Number.isNaN(expiryMs)
+          ? now + ARTWORK_CACHE_TTL_MS
+          : Math.min(now + ARTWORK_CACHE_TTL_MS, expiryMs - ARTWORK_EXPIRY_BUFFER_MS);
+        if (expiresAt > now) {
+          badgeArtworkCache.set(badge.id, { url, expiresAt });
+        }
+        return url;
+      }
+    }
+
+    const fallback = badge.coverUrl ?? null;
+    badgeArtworkCache.set(badge.id, { url: fallback, expiresAt: now + ARTWORK_CACHE_TTL_MS });
+    return fallback;
+  } catch (error) {
+    console.warn(`Failed to load artwork for badge ${badge.id}:`, error);
+    return badge.coverUrl ?? null;
+  }
+}
+
+export function performBadgeClaim(
+  notion: NotionClient,
+  badgeId: string,
+  notionUserId: string,
+  fallbackName: string,
+): Promise<BadgeClaimResult> {
+  return withLocks(badgeClaimLocks, [`badge:${badgeId}`, `user:${notionUserId}`], async () => {
+    const [freshProfiles, freshBadgePage] = await Promise.all([
+      findProfilesByNotionUserId(notion, notionUserId),
+      notion.pages.retrieve({ page_id: badgeId }),
+    ]);
+
+    if (freshProfiles.length === 0) {
+      return { status: "profile_not_found" };
+    }
+    if (freshProfiles.length > 1) {
+      return { status: "duplicate_profiles", count: freshProfiles.length };
+    }
+    if (!isFullPage(freshBadgePage)) {
+      throw new Error("Could not retrieve the latest badge entry from Notion.");
+    }
+
+    const freshProfilePage = freshProfiles[0]!;
+    const profileProps = freshProfilePage.properties;
+    const badge = parseBadgePage(freshBadgePage);
+
+    const profileName = extractText(findProperty(profileProps, ["Name"])) || fallbackName;
+    const badgesPropKey =
+      findPropertyKey(profileProps, ["Rewards / Badges"]) ?? PROFILE_BADGES_PROPERTY;
+
+    const existingProfileBadgeIds = extractRelationIds(profileProps[badgesPropKey]);
+    const existingClaimedByIds = extractPeopleIds(
+      findProperty(freshBadgePage.properties, ["Claimed by:"]),
+    );
+
+    if (
+      existingClaimedByIds.includes(notionUserId) ||
+      existingProfileBadgeIds.includes(badgeId)
+    ) {
+      return { status: "already_claimed", badge, profileName };
+    }
+
+    if (badge.deductible === null || badge.deductible < 0) {
+      return { status: "invalid_cost", badge };
+    }
+
+    const previousMana = extractNumber(findProperty(profileProps, ["Mana"])) ?? 0;
+    const previousDeductedMana =
+      extractNumber(findProperty(profileProps, ["Deducted Mana"])) ?? 0;
+
+    if (previousMana < badge.deductible) {
+      return {
+        status: "insufficient_mana",
+        badge,
+        profileName,
+        currentMana: previousMana,
+        requiredMana: badge.deductible,
+      };
+    }
+
+    const mergedProfileBadgeIds = Array.from(new Set([...existingProfileBadgeIds, badgeId]));
+    const mergedClaimedByIds = Array.from(new Set([...existingClaimedByIds, notionUserId]));
+
+    // Mirror performDailyCheckin: write Deducted Mana and let Notion's automation update Mana.
+    const profileUpdate: NonNullable<UpdatePageParameters["properties"]> = {
+      [badgesPropKey]: {
+        relation: mergedProfileBadgeIds.map((id) => ({ id })),
+      },
+    };
+    if (badge.deductible > 0) {
+      profileUpdate["Deducted Mana"] = { number: badge.deductible };
+    }
+
+    await notion.pages.update({
+      page_id: freshProfilePage.id,
+      properties: profileUpdate,
+    });
+
+    try {
+      await notion.pages.update({
+        page_id: badgeId,
+        properties: {
+          "Claimed by:": {
+            people: mergedClaimedByIds.map((id) => ({ id })),
+          },
+        },
+      });
+    } catch (error) {
+      // Best-effort rollback of the profile update if recording the claim on the badge fails.
+      try {
+        const rollbackUpdate: NonNullable<UpdatePageParameters["properties"]> = {
+          [badgesPropKey]: {
+            relation: existingProfileBadgeIds.map((id) => ({ id })),
+          },
+        };
+        if (badge.deductible > 0) {
+          rollbackUpdate["Deducted Mana"] = { number: previousDeductedMana };
+        }
+        await notion.pages.update({
+          page_id: freshProfilePage.id,
+          properties: rollbackUpdate,
+        });
+      } catch (rollbackError) {
+        console.error("Failed to roll back Haribot profile badge claim update:", rollbackError);
+      }
+      throw error;
+    }
+
+    badgesCache.clear();
+    leaderboardCache.clear();
+
+    return {
+      status: "ok",
+      badge: {
+        ...badge,
+        claimedByIds: mergedClaimedByIds,
+      },
+      profileName,
+      previousMana,
+      deductedMana: badge.deductible,
+      remainingMana: previousMana - badge.deductible,
+    };
+  });
 }
 
 export function performDailyCheckin(
