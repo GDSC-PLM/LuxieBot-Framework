@@ -942,8 +942,7 @@ describe("Haribot Badges views", () => {
         canToggleView: true,
       }).toJSON(),
     );
-    expect(available).toContain("Available Badges");
-    expect(available).toContain("150 Mana");
+    expect(available).toContain("***Alice** | 🔮 **150 Mana***");
     expect(available).toContain("🔓 **[Getting Started](");
     expect(available).toContain("🔒 **[Onboarded](");
     expect(available).toContain("✅ **[Claimed Badge](");
@@ -952,6 +951,13 @@ describe("Haribot Badges views", () => {
     expect(available).toContain(HARIBOT_CUSTOM_IDS.badgesSelect);
     expect(available).toContain(HARIBOT_CUSTOM_IDS.badgesToggleView);
     expect(available).toContain("Show Claimed");
+
+    const unlinkedJson = buildBadgeCatalogContainer(badges, 0, {
+      mode: "all",
+    }).toJSON();
+    const unlinkedHeader = (unlinkedJson.components[0] as { content: string }).content;
+    expect(unlinkedHeader).not.toContain("\n**");
+    expect(unlinkedHeader).not.toContain("150 Mana");
 
     const emptyClaimed = JSON.stringify(
       buildBadgeCatalogContainer([], 0, {

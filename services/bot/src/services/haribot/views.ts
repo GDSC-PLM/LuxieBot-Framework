@@ -520,14 +520,15 @@ export function buildBadgeCatalogContainer(
 
   const metaParts: string[] = [];
   if (options.linkedDisplayName) {
-    metaParts.push(`**${options.linkedDisplayName}**`);
+    metaParts.push(`${options.linkedDisplayName}`);
   }
   if (options.profile) {
-    metaParts.push(`🔮 **${options.profile.mana.toLocaleString()} Mana**`);
+    metaParts.push(`you have 🔮 **${options.profile.mana.toLocaleString()} Mana**`);
   } else if (options.hasDuplicateProfiles) {
     metaParts.push("Duplicate profiles found — contact a guildmaster");
   }
-  const header = `[**Haribot Badges**](${HARIBOT_BADGES_URL})`;
+  const subtitle = metaParts.length ? `\n*${metaParts.join(", ")}*` : "";
+  const header = `[**Haribot Badges**](${HARIBOT_BADGES_URL})${subtitle}`;
 
   const toggleRow = options.canToggleView ? buildBadgeToggleRow(options.mode, disabled) : null;
 
@@ -550,7 +551,7 @@ export function buildBadgeCatalogContainer(
       let statusEmoji = "";
       if (options.profile && !options.hasDuplicateProfiles) {
         if (isBadgeClaimedByUser(badge, options.notionUserId, options.profile)) {
-          statusEmoji = "✅ ";
+          statusEmoji = "🏅 ";
         } else if (badge.deductible !== null && badge.deductible >= 0) {
           statusEmoji = badge.deductible <= options.profile.mana ? "🔓 " : "🔒 ";
         }
@@ -769,8 +770,8 @@ export function buildBadgeClaimResultContainer(
           new TextDisplayBuilder().setContent(
             [
               `${claimant} claimed **[${result.badge.title}](${result.badge.url})**!`,
-              `🔮 **Mana Spent:** -${result.deductedMana.toLocaleString()} Mana`,
-              `🔮 **Remaining Mana:** \`${result.previousMana.toLocaleString()}\` → \`${result.remainingMana.toLocaleString()}\``,
+              `🧾 ${result.deductedMana.toLocaleString()} Mana spent`,
+              `🔮 You now have ${result.previousMana.toLocaleString()} → ${result.remainingMana.toLocaleString()} Mana`,
             ].join("\n"),
           ),
         );
