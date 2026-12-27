@@ -12,6 +12,7 @@ import {
   fetchActiveQuests,
   fetchAllQuests,
   fetchLeaderboard,
+  fetchProfileForNotionUser,
   fetchTodayCheckin,
   filterAndSortProfiles,
   filterExpiringQuests,
@@ -19,6 +20,7 @@ import {
   findProfileForNotionUser,
   findQuest,
   getUniqueGuilds,
+  hasUserCheckedIn,
   parseLeaderboardSort,
   type HaribotQuest,
 } from "@/services/haribot/HaribotService";
@@ -27,6 +29,7 @@ import {
   LEADERBOARD_PAGE_SIZE,
   PAGE_SIZE,
   buildCheckinContainer,
+  buildCheckinResultContainer,
   buildInvalidChannelContainer,
   buildLeaderboardContainer,
   buildNoDailyCheckinContainer,
@@ -281,11 +284,36 @@ async function handleCheckinSubcommand(
   notion: NotionClient,
 ) {
   const today = manilaDate();
-  const entry = await fetchTodayCheckin(notion, today);
+  const [entry, linkedAccount] = await Promise.all([
+    fetchTodayCheckin(notion, today),
+    getLinkedNotionAccount(interaction.user.id).catch((error) => {
+      console.warn("Failed to look up linked Notion account for /quests checkin:", error);
+      return null;
+    }),
+  ]);
 
-  return interaction.editReply(
-    v2Payload(entry ? buildCheckinContainer(entry) : buildNoDailyCheckinContainer(today)),
-  );
+  if (!entry) {
+    return interaction.editReply(v2Payload(buildNoDailyCheckinContainer(today)));
+  }
+
+  if (linkedAccount) {
+    const linkedProfile = await fetchProfileForNotionUser(notion, linkedAccount.notion_user_id);
+    if (hasUserCheckedIn(entry, linkedAccount.notion_user_id, linkedProfile)) {
+      const profileName =
+        linkedProfile?.name || linkedAccount.notion_name || interaction.user.displayName;
+      return interaction.editReply(
+        v2Payload(
+          buildCheckinResultContainer({
+            status: "already_checked_in",
+            profileName,
+            url: entry.url,
+          }),
+        ),
+      );
+    }
+  }
+
+  return interaction.editReply(v2Payload(buildCheckinContainer(entry)));
 }
 
 const SUBCOMMANDS: Record<QuestSubcommand, SubcommandSpec> = {

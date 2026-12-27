@@ -1,12 +1,15 @@
 import { describe, expect, test } from "bun:test";
 import type { Client as NotionClient } from "@notionhq/client";
 import {
+  fetchProfileForNotionUser,
+  fetchTodayCheckin,
   filterAndSortProfiles,
   filterExpiringQuests,
   filterQuests,
   findProfileForNotionUser,
   findQuest,
   getUniqueGuilds,
+  hasUserCheckedIn,
   isQuestExpired,
   performDailyCheckin,
   type HaribotProfile,
@@ -15,6 +18,7 @@ import {
 import {
   HARIBOT_CUSTOM_IDS,
   buildCheckinContainer,
+  buildCheckinResultContainer,
   buildLeaderboardContainer,
   buildQuestBoardContainer,
   buildQuestDetailContainer,
@@ -50,6 +54,7 @@ function makeProfile(overrides: Partial<HaribotProfile> = {}): HaribotProfile {
     guilds: ["Tech Guild"],
     notionUserIds: ["u-1"],
     recentQuestIds: [],
+    dailyCheckinIds: [],
     url: "https://notion.so/p-1",
     ...overrides,
   };
@@ -57,10 +62,17 @@ function makeProfile(overrides: Partial<HaribotProfile> = {}): HaribotProfile {
 
 describe("HaribotService pure helpers", () => {
   test("filterQuests filters by guild, difficulty, and claimed status", () => {
-    const profile = makeProfile({ notionUserIds: ["u-1"], recentQuestIds: ["q-rel"] });
+    const profile = makeProfile({
+      notionUserIds: ["u-1"],
+      recentQuestIds: ["q-rel"],
+    });
     const quests = [
       makeQuest({ id: "q-ok", guilds: ["Tech Guild"], difficulty: "Easy" }),
-      makeQuest({ id: "q-guild", guilds: ["Design Guild"], difficulty: "Easy" }),
+      makeQuest({
+        id: "q-guild",
+        guilds: ["Design Guild"],
+        difficulty: "Easy",
+      }),
       makeQuest({ id: "q-diff", guilds: ["Tech Guild"], difficulty: "Hard" }),
       makeQuest({ id: "q-rel", guilds: ["Tech Guild"], difficulty: "Easy" }),
       makeQuest({
@@ -105,12 +117,12 @@ describe("HaribotService pure helpers", () => {
     expect(isQuestExpired({ expiresAt: "2026-12-26", expiresAtTimestamp: null }, now, today)).toBe(
       true,
     );
-    expect(isQuestExpired({ expiresAt: "2026-12-27", expiresAtTimestamp: now - 1 }, now, today)).toBe(
-      true,
-    );
-    expect(isQuestExpired({ expiresAt: "2026-12-27", expiresAtTimestamp: now + 1 }, now, today)).toBe(
-      false,
-    );
+    expect(
+      isQuestExpired({ expiresAt: "2026-12-27", expiresAtTimestamp: now - 1 }, now, today),
+    ).toBe(true);
+    expect(
+      isQuestExpired({ expiresAt: "2026-12-27", expiresAtTimestamp: now + 1 }, now, today),
+    ).toBe(false);
     expect(isQuestExpired({ expiresAt: "2026-12-28", expiresAtTimestamp: null }, now, today)).toBe(
       false,
     );
@@ -120,10 +132,26 @@ describe("HaribotService pure helpers", () => {
   test("filterQuests supports expiredOnly and sorts expired quests most-recent first", () => {
     const now = Date.parse("2026-12-27T04:00:00.000Z");
     const quests = [
-      makeQuest({ id: "active-1", expiresAt: "2026-12-30", guilds: ["Tech Guild"] }),
-      makeQuest({ id: "exp-old", expiresAt: "2026-12-20", guilds: ["Tech Guild"] }),
-      makeQuest({ id: "exp-new", expiresAt: "2026-12-25", guilds: ["Tech Guild"] }),
-      makeQuest({ id: "exp-art", expiresAt: "2026-12-26", guilds: ["Art Guild"] }),
+      makeQuest({
+        id: "active-1",
+        expiresAt: "2026-12-30",
+        guilds: ["Tech Guild"],
+      }),
+      makeQuest({
+        id: "exp-old",
+        expiresAt: "2026-12-20",
+        guilds: ["Tech Guild"],
+      }),
+      makeQuest({
+        id: "exp-new",
+        expiresAt: "2026-12-25",
+        guilds: ["Tech Guild"],
+      }),
+      makeQuest({
+        id: "exp-art",
+        expiresAt: "2026-12-26",
+        guilds: ["Art Guild"],
+      }),
       makeQuest({ id: "no-exp", expiresAt: null, guilds: ["Tech Guild"] }),
     ];
 
@@ -164,8 +192,20 @@ describe("HaribotService pure helpers", () => {
   });
 
   test("filterAndSortProfiles respects guild filter and sort tie-breakers", () => {
-    const alice = makeProfile({ id: "a", name: "Alice", xp: 100, gold: 50, mana: 10 });
-    const bob = makeProfile({ id: "b", name: "Bob", xp: 200, gold: 50, mana: 30 });
+    const alice = makeProfile({
+      id: "a",
+      name: "Alice",
+      xp: 100,
+      gold: 50,
+      mana: 10,
+    });
+    const bob = makeProfile({
+      id: "b",
+      name: "Bob",
+      xp: 200,
+      gold: 50,
+      mana: 30,
+    });
     const cara = makeProfile({
       id: "c",
       name: "Cara",
@@ -176,21 +216,36 @@ describe("HaribotService pure helpers", () => {
     });
 
     expect(
-      filterAndSortProfiles([alice, bob, cara], { guild: "tech guild", sort: "gold" }).map(
-        (p) => p.id,
-      ),
+      filterAndSortProfiles([alice, bob, cara], {
+        guild: "tech guild",
+        sort: "gold",
+      }).map((p) => p.id),
     ).toEqual(["b", "a"]);
     expect(
-      filterAndSortProfiles([alice, bob, cara], { guild: null, sort: "mana" }).map((p) => p.id),
+      filterAndSortProfiles([alice, bob, cara], {
+        guild: null,
+        sort: "mana",
+      }).map((p) => p.id),
     ).toEqual(["c", "b", "a"]);
     expect(
-      filterAndSortProfiles([alice, bob, cara], { guild: null, sort: "xp" }).map((p) => p.id),
+      filterAndSortProfiles([alice, bob, cara], {
+        guild: null,
+        sort: "xp",
+      }).map((p) => p.id),
     ).toEqual(["c", "b", "a"]);
   });
 
   test("findProfileForNotionUser resolves profile matching notionUserId", () => {
-    const alice = makeProfile({ id: "p-a", name: "Alice", notionUserIds: ["u-a"] });
-    const bob = makeProfile({ id: "p-b", name: "Bob", notionUserIds: ["u-b1", "u-b2"] });
+    const alice = makeProfile({
+      id: "p-a",
+      name: "Alice",
+      notionUserIds: ["u-a"],
+    });
+    const bob = makeProfile({
+      id: "p-b",
+      name: "Bob",
+      notionUserIds: ["u-b1", "u-b2"],
+    });
     const profiles = [alice, bob];
 
     expect(findProfileForNotionUser(profiles, "u-a")).toBe(alice);
@@ -199,9 +254,109 @@ describe("HaribotService pure helpers", () => {
   });
 
   test("getUniqueGuilds deduplicates and sorts alphabetically", () => {
+    expect(getUniqueGuilds([{ guilds: ["Web", "AI"] }, { guilds: ["AI", "Design"] }])).toEqual([
+      "AI",
+      "Design",
+      "Web",
+    ]);
+  });
+
+  test("hasUserCheckedIn matches direct user id, profile notionUserIds, and dailyCheckinIds", () => {
+    const entry = {
+      id: "entry-1",
+      date: "2026-12-27",
+      checkedInCount: 1,
+      checkedInUserIds: ["u-checked"],
+      url: "https://notion.so/entry-1",
+    };
+
+    expect(hasUserCheckedIn(entry, "u-checked")).toBe(true);
+    expect(hasUserCheckedIn(entry, "u-other", null)).toBe(false);
     expect(
-      getUniqueGuilds([{ guilds: ["Web", "AI"] }, { guilds: ["AI", "Design"] }]),
-    ).toEqual(["AI", "Design", "Web"]);
+      hasUserCheckedIn(entry, "u-other", makeProfile({ notionUserIds: ["u-alt", "u-checked"] })),
+    ).toBe(true);
+    expect(
+      hasUserCheckedIn(
+        entry,
+        "u-other",
+        makeProfile({
+          notionUserIds: ["u-other"],
+          dailyCheckinIds: ["entry-1"],
+        }),
+      ),
+    ).toBe(true);
+    expect(
+      hasUserCheckedIn(
+        entry,
+        "u-other",
+        makeProfile({
+          notionUserIds: ["u-other"],
+          dailyCheckinIds: ["entry-old"],
+        }),
+      ),
+    ).toBe(false);
+  });
+
+  test("fetchTodayCheckin and fetchProfileForNotionUser parse check-in fields including trailing nbsp key", async () => {
+    const mockNotion = {
+      dataSources: {
+        async query(args: { filter: { property: string } }) {
+          if (args.filter.property === "Date") {
+            return {
+              results: [
+                {
+                  object: "page",
+                  id: "entry-42",
+                  url: "https://notion.so/entry-42",
+                  properties: {
+                    Date: { type: "date", date: { start: "2026-12-27" } },
+                    "Checked in": {
+                      type: "people",
+                      people: [{ id: "u-1" }, { id: "u-2" }],
+                    },
+                  },
+                },
+              ],
+            };
+          }
+
+          return {
+            results: [
+              {
+                object: "page",
+                id: "prof-42",
+                url: "https://notion.so/prof-42",
+                properties: {
+                  Name: {
+                    type: "title",
+                    title: [{ type: "text", plain_text: "Alice" }],
+                  },
+                  "Daily Check in\u00a0": {
+                    type: "relation",
+                    relation: [{ id: "entry-42" }],
+                  },
+                  Person: { type: "people", people: [{ id: "u-1" }] },
+                },
+              },
+            ],
+          };
+        },
+      },
+    } as unknown as NotionClient;
+
+    const entry = await fetchTodayCheckin(mockNotion, "2026-12-27");
+    expect(entry).toEqual({
+      id: "entry-42",
+      date: "2026-12-27",
+      checkedInCount: 2,
+      checkedInUserIds: ["u-1", "u-2"],
+      url: "https://notion.so/entry-42",
+    });
+
+    const profile = await fetchProfileForNotionUser(mockNotion, "u-1");
+    expect(profile?.id).toBe("prof-42");
+    expect(profile?.dailyCheckinIds).toEqual(["entry-42"]);
+    expect(profile?.notionUserIds).toEqual(["u-1"]);
   });
 });
 
@@ -243,7 +398,7 @@ describe("discordV2 and Haribot views", () => {
     );
     expect(hiding).toContain("Hiding claimed for **Alice**");
     expect(hiding).toContain(HARIBOT_CUSTOM_IDS.boardToggleClaimed);
-    expect(hiding).toContain("Show Claimed Quests");
+    expect(hiding).toContain("Show Claimed");
 
     const showing = JSON.stringify(
       buildQuestBoardContainer([makeQuest()], 0, {
@@ -254,7 +409,7 @@ describe("discordV2 and Haribot views", () => {
     );
     expect(showing).not.toContain("Hiding claimed for");
     expect(showing).toContain(HARIBOT_CUSTOM_IDS.boardToggleClaimed);
-    expect(showing).toContain("Hide Claimed Quests");
+    expect(showing).toContain("Hide Claimed");
 
     const emptyWithToggle = JSON.stringify(
       buildQuestBoardContainer([], 0, {
@@ -264,7 +419,7 @@ describe("discordV2 and Haribot views", () => {
       }).toJSON(),
     );
     expect(emptyWithToggle).toContain(HARIBOT_CUSTOM_IDS.boardToggleClaimed);
-    expect(emptyWithToggle).toContain("Show Claimed Quests");
+    expect(emptyWithToggle).toContain("Show Claimed");
 
     const unlinked = JSON.stringify(
       buildQuestBoardContainer([makeQuest()], 0, { hiddenFor: null }).toJSON(),
@@ -279,7 +434,7 @@ describe("discordV2 and Haribot views", () => {
       }).toJSON(),
     );
     expect(activeWithExpiredToggle).toContain(HARIBOT_CUSTOM_IDS.boardToggleExpired);
-    expect(activeWithExpiredToggle).toContain("Show Expired Quests");
+    expect(activeWithExpiredToggle).toContain("Show Expired");
     expect(activeWithExpiredToggle).not.toContain("**Expired Quests**");
 
     const expiredBoard = JSON.stringify(
@@ -290,7 +445,7 @@ describe("discordV2 and Haribot views", () => {
     );
     expect(expiredBoard).toContain("**Expired Quests**");
     expect(expiredBoard).toContain(HARIBOT_CUSTOM_IDS.boardToggleExpired);
-    expect(expiredBoard).toContain("Show Active Quests");
+    expect(expiredBoard).toContain("Show Active");
     expect(expiredBoard).toContain("⌛ Expired (2020-01-15)");
     expect(expiredBoard).not.toContain("d left");
 
@@ -302,12 +457,13 @@ describe("discordV2 and Haribot views", () => {
     );
     expect(emptyExpired).toContain("No expired quests match your filters right now.");
     expect(emptyExpired).toContain(HARIBOT_CUSTOM_IDS.boardToggleExpired);
-    expect(emptyExpired).toContain("Show Active Quests");
+    expect(emptyExpired).toContain("Show Active");
 
     const expiredDetail = JSON.stringify(
       buildQuestDetailContainer(makeQuest({ expiresAt: "2020-01-15" })).toJSON(),
     );
-    expect(expiredDetail).toContain("`2020-01-15` (⌛ Expired)");
+    expect(expiredDetail).toContain("⌛ Expired (2020-01-15)");
+    expect(expiredDetail).not.toContain("⏳ ⌛");
   });
 
   test("buildCheckinContainer uses HARIBOT_CUSTOM_IDS.checkin", () => {
@@ -315,10 +471,23 @@ describe("discordV2 and Haribot views", () => {
       id: "entry-123",
       date: "2026-12-27",
       checkedInCount: 4,
+      checkedInUserIds: ["u-1", "u-2", "u-3", "u-4"],
       url: "https://notion.so/entry-123",
     });
     const json = JSON.stringify(container.toJSON());
     expect(json).toContain(HARIBOT_CUSTOM_IDS.checkin("entry-123"));
+  });
+
+  test("buildCheckinResultContainer renders already checked in without a check-in button", () => {
+    const container = buildCheckinResultContainer({
+      status: "already_checked_in",
+      profileName: "Alice",
+      url: "https://notion.so/entry-123",
+    });
+    const json = JSON.stringify(container.toJSON());
+    expect(json).toContain("## Already Checked In");
+    expect(json).toContain("**Alice**");
+    expect(json).not.toContain(HARIBOT_CUSTOM_IDS.checkinPrefix);
   });
 });
 
@@ -326,7 +495,13 @@ describe("performDailyCheckin", () => {
   function createMockNotion(
     profiles: Record<
       string,
-      { userId: string; name: string; xp: number; newlyObtainedXp?: number; relations: string[] }
+      {
+        userId: string;
+        name: string;
+        xp: number;
+        newlyObtainedXp?: number;
+        relations: string[];
+      }
     >,
     checkinPeople: string[],
   ) {
@@ -347,9 +522,15 @@ describe("performDailyCheckin", () => {
         id: pageId,
         url: `https://notion.so/${pageId}`,
         properties: {
-          Name: { type: "title", title: [{ type: "text", plain_text: p.name }] },
+          Name: {
+            type: "title",
+            title: [{ type: "text", plain_text: p.name }],
+          },
           "Overall XP": { type: "number", number: p.xp },
-          "Newly Obtained XP": { type: "number", number: p.newlyObtainedXp ?? 0 },
+          "Newly Obtained XP": {
+            type: "number",
+            number: p.newlyObtainedXp ?? 0,
+          },
           "Daily Check in": {
             type: "relation",
             relation: p.relations.map((id) => ({ id })),
@@ -391,10 +572,7 @@ describe("performDailyCheckin", () => {
           }
           return makeCheckinPage(args.page_id);
         },
-        async update(args: {
-          page_id: string;
-          properties: Record<string, any>;
-        }) {
+        async update(args: { page_id: string; properties: Record<string, any> }) {
           await delay(10);
           if (args.page_id in state.profiles) {
             const p = state.profiles[args.page_id]!;
@@ -452,6 +630,7 @@ describe("performDailyCheckin", () => {
         id: "entry-1",
         date: "2026-12-27",
         checkedInCount: 2,
+        checkedInUserIds: ["existing-user", "user-1"],
         url: "https://notion.so/entry-1",
       },
     });

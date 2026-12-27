@@ -52,6 +52,7 @@ export interface HaribotProfile {
   guilds: string[];
   notionUserIds: string[];
   recentQuestIds: string[];
+  dailyCheckinIds: string[];
   url: string;
 }
 
@@ -59,6 +60,7 @@ export interface DailyCheckinEntry {
   id: string;
   date: string;
   checkedInCount: number;
+  checkedInUserIds: string[];
   url: string;
 }
 
@@ -201,6 +203,7 @@ function parseProfilePage(page: PageObjectResponse): HaribotProfile {
     recentQuestIds: extractRelationIds(
       findProperty(props, ["Recent Quest", "Recent Quests", "Claimed Quests"]),
     ),
+    dailyCheckinIds: extractRelationIds(findProperty(props, ["Daily Check in"])),
     url: page.url,
   };
 }
@@ -210,10 +213,13 @@ function parseDailyCheckinPage(page: PageObjectResponse): DailyCheckinEntry | nu
   const date = dateProp?.type === "date" ? dateProp.date?.start : undefined;
   if (!date) return null;
 
+  const checkedInUserIds = extractPeopleIds(findProperty(page.properties, ["Checked in"]));
+
   return {
     id: page.id,
     date,
-    checkedInCount: extractPeopleIds(findProperty(page.properties, ["Checked in"])).length,
+    checkedInCount: checkedInUserIds.length,
+    checkedInUserIds,
     url: page.url,
   };
 }
@@ -333,6 +339,17 @@ export function findProfileForNotionUser(
   return profiles.find((profile) => profile.notionUserIds.includes(notionUserId)) ?? null;
 }
 
+export function hasUserCheckedIn(
+  entry: DailyCheckinEntry,
+  notionUserId: string,
+  profile?: HaribotProfile | null,
+): boolean {
+  if (entry.checkedInUserIds.includes(notionUserId)) return true;
+  if (!profile) return false;
+  if (entry.checkedInUserIds.some((id) => profile.notionUserIds.includes(id))) return true;
+  return profile.dailyCheckinIds.includes(entry.id);
+}
+
 export async function fetchAllQuests(
   notion: NotionClient,
   bypassCache = false,
@@ -423,6 +440,14 @@ async function findProfileByNotionUserId(
   return null;
 }
 
+export async function fetchProfileForNotionUser(
+  notion: NotionClient,
+  notionUserId: string,
+): Promise<HaribotProfile | null> {
+  const page = await findProfileByNotionUserId(notion, notionUserId);
+  return page ? parseProfilePage(page) : null;
+}
+
 export function performDailyCheckin(
   notion: NotionClient,
   entryId: string,
@@ -511,11 +536,16 @@ export function performDailyCheckin(
 
     const parsedEntry = parseDailyCheckinPage(freshCheckinPage);
     const entry: DailyCheckinEntry = parsedEntry
-      ? { ...parsedEntry, checkedInCount: mergedPeopleIds.length }
+      ? {
+          ...parsedEntry,
+          checkedInCount: mergedPeopleIds.length,
+          checkedInUserIds: mergedPeopleIds,
+        }
       : {
           id: entryId,
           date: manilaDate(),
           checkedInCount: mergedPeopleIds.length,
+          checkedInUserIds: mergedPeopleIds,
           url: freshCheckinPage.url,
         };
 

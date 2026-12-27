@@ -48,7 +48,6 @@ export const HARIBOT_CUSTOM_IDS = {
 const DIFFICULTY_EMOJI: Record<string, string> = {
   easy: "🟢",
   mid: "🟡",
-  medium: "🟡",
   hard: "🔴",
 };
 
@@ -83,13 +82,13 @@ function formatBoardExpiration(quest: HaribotQuest, today: string, now: number):
 }
 
 function formatExpiration(quest: HaribotQuest, today: string, now: number): string {
-  if (!quest.expiresAt) return "No expiration";
-  if (isQuestExpired(quest, now, today)) return `\`${quest.expiresAt}\` (⌛ Expired)`;
+  if (!quest.expiresAt) return "⏳ No expiration";
+  if (isQuestExpired(quest, now, today)) return `⌛ Expired (${quest.expiresAt})`;
   const diff = daysBetween(today, quest.expiresAt);
-  if (diff === 0) return `\`${quest.expiresAt}\` (⏰ Expires today!)`;
-  if (diff === 1) return `\`${quest.expiresAt}\` (⏰ Expires tomorrow)`;
-  if (diff <= 3) return `\`${quest.expiresAt}\` (⏳ ${diff} days left)`;
-  return `\`${quest.expiresAt}\``;
+  if (diff === 0) return `⏰ \`${quest.expiresAt}\` (Expires today!)`;
+  if (diff === 1) return `⏰ \`${quest.expiresAt}\` (Expires tomorrow)`;
+  if (diff <= 3) return `⏳ \`${quest.expiresAt}\` (${diff} days left)`;
+  return `⏳ ${quest.expiresAt}`;
 }
 
 function formatReward(quest: HaribotQuest): string {
@@ -121,7 +120,7 @@ export function buildQuestDetailContainer(
     formatDifficulty(quest.difficulty),
     `🛡️ ${quest.guilds.join(", ")}`,
     formatReward(quest),
-    `⏳ ${formatExpiration(quest, today, now)}`,
+    formatExpiration(quest, today, now),
   ].join("\n");
 
   const buttons: ButtonBuilder[] = [
@@ -165,7 +164,7 @@ function buildBoardToggleRow(
     buttons.push(
       new ButtonBuilder()
         .setCustomId(HARIBOT_CUSTOM_IDS.boardToggleClaimed)
-        .setLabel(options.hideClaimed ? "Show Claimed Quests" : "Hide Claimed Quests")
+        .setLabel(options.hideClaimed ? "Show Claimed" : "Hide Claimed")
         .setStyle(ButtonStyle.Secondary)
         .setDisabled(disabled),
     );
@@ -175,7 +174,7 @@ function buildBoardToggleRow(
     buttons.push(
       new ButtonBuilder()
         .setCustomId(HARIBOT_CUSTOM_IDS.boardToggleExpired)
-        .setLabel(options.showExpired ? "Show Active Quests" : "Show Expired Quests")
+        .setLabel(options.showExpired ? "Show Active" : "Show Expired")
         .setStyle(ButtonStyle.Secondary)
         .setDisabled(disabled),
     );
@@ -423,7 +422,7 @@ export function buildCheckinResultContainer(result: DailyCheckinResult): Contain
   if (result.status === "already_checked_in") {
     return buildInfoContainer(
       "## Already Checked In",
-      `**${result.profileName}** has already checked in today! Check back tomorrow (UTC+8) or view [today's entry in Notion](${result.url}).`,
+      `**${result.profileName}** has already checked in today! Check back in again tomorrow (UTC+8)..`,
       REMINDER_COLOR,
     );
   }
