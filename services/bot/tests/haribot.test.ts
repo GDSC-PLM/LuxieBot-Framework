@@ -186,7 +186,10 @@ describe("discordV2 and Haribot views", () => {
 
 describe("performDailyCheckin", () => {
   function createMockNotion(
-    profiles: Record<string, { userId: string; name: string; xp: number; relations: string[] }>,
+    profiles: Record<
+      string,
+      { userId: string; name: string; xp: number; newlyObtainedXp?: number; relations: string[] }
+    >,
     checkinPeople: string[],
   ) {
     let profileQueries = 0;
@@ -208,7 +211,7 @@ describe("performDailyCheckin", () => {
         properties: {
           Name: { type: "title", title: [{ type: "text", plain_text: p.name }] },
           "Overall XP": { type: "number", number: p.xp },
-          "Newly Obtained XP": { type: "number", number: 0 },
+          "Newly Obtained XP": { type: "number", number: p.newlyObtainedXp ?? 0 },
           "Daily Check in": {
             type: "relation",
             relation: p.relations.map((id) => ({ id })),
@@ -259,6 +262,9 @@ describe("performDailyCheckin", () => {
             const p = state.profiles[args.page_id]!;
             if ("Overall XP" in args.properties) {
               p.xp = args.properties["Overall XP"].number;
+            }
+            if ("Newly Obtained XP" in args.properties) {
+              p.newlyObtainedXp = args.properties["Newly Obtained XP"].number;
             }
             if ("Daily Check in" in args.properties) {
               p.relations = args.properties["Daily Check in"].relation.map(
@@ -311,6 +317,9 @@ describe("performDailyCheckin", () => {
         url: "https://notion.so/entry-1",
       },
     });
+    // Notion owns adding Newly Obtained XP into Overall XP.
+    expect(mock.state.profiles["prof-1"]?.xp).toBe(50);
+    expect(mock.state.profiles["prof-1"]?.newlyObtainedXp).toBe(10);
   });
 
   test("serializes concurrent check-ins for the same entryId without losing updates", async () => {
@@ -354,9 +363,12 @@ describe("performDailyCheckin", () => {
 
     expect(first.status).toBe("rejected");
     expect(second.status).toBe("fulfilled");
-    // Alice's XP rolled back cleanly, Bob's check-in succeeded.
+    // Alice's Newly Obtained XP rolled back cleanly, Bob's check-in succeeded.
+    // Overall XP is not written directly because Notion owns adding Newly Obtained XP.
     expect(mock.state.profiles["prof-a"]?.xp).toBe(10);
-    expect(mock.state.profiles["prof-b"]?.xp).toBe(30);
+    expect(mock.state.profiles["prof-a"]?.newlyObtainedXp).toBe(0);
+    expect(mock.state.profiles["prof-b"]?.xp).toBe(20);
+    expect(mock.state.profiles["prof-b"]?.newlyObtainedXp).toBe(10);
     expect(mock.state.checkinPeople).toEqual(["user-b"]);
   });
 });

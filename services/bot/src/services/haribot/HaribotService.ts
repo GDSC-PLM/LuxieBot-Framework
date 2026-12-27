@@ -465,7 +465,6 @@ export function performDailyCheckin(
         [checkinPropKey]: {
           relation: mergedRelationIds.map((id) => ({ id })),
         },
-        "Overall XP": { number: newXp },
         "Newly Obtained XP": { number: DAILY_CHECKIN_XP },
       },
     });
@@ -488,7 +487,6 @@ export function performDailyCheckin(
             [checkinPropKey]: {
               relation: existingRelationIds.map((id) => ({ id })),
             },
-            "Overall XP": { number: previousXp },
             "Newly Obtained XP": { number: previousNewXp },
           },
         });
