@@ -177,7 +177,7 @@ function buildBoardToggleRow(
     buttons.push(
       new ButtonBuilder()
         .setCustomId(HARIBOT_CUSTOM_IDS.boardToggleClaimed)
-        .setLabel(options.hideClaimed ? "Show Claimed" : "Hide Claimed")
+        .setLabel(options.hideClaimed ? "Show Claimed" : "Show Available")
         .setStyle(ButtonStyle.Secondary)
         .setDisabled(disabled),
     );
@@ -221,7 +221,7 @@ export function buildQuestBoardContainer(
   if (filters.showExpired) filterLabels.push("**Expired Quests**");
   if (filters.guild) filterLabels.push(`Guild: **${filters.guild}**`);
   if (filters.difficulty) filterLabels.push(`Difficulty: **${filters.difficulty}**`);
-  if (filters.hiddenFor) filterLabels.push(`Hiding claimed for **${filters.hiddenFor}**`);
+  if (filters.hiddenFor) filterLabels.push(`Hiding claimed for ${filters.hiddenFor}`);
   const filterSubtitle = filterLabels.length ? `\n*${filterLabels.join(" | ")}*` : "";
 
   const toggleRow = buildBoardToggleRow(filters, disabled);
