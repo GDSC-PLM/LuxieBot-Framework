@@ -6,6 +6,7 @@ import type {
 import { addDays, manilaDate, truncate } from "@/utils/format";
 import {
   createTtlCache,
+  extractFirstFileAsset,
   extractMultiSelect,
   extractNumber,
   extractPeopleIds,
@@ -22,14 +23,17 @@ export const HARIBOT_QUESTS_URL = "https://app.notion.com/p/27bc5d8d20d0806da65f
 export const HARIBOT_PROFILES_URL = "https://app.notion.com/p/27bc5d8d20d080239921fb9805c3fe88";
 export const DAILY_CHECKIN_URL = "https://app.notion.com/p/390c5d8d20d08010941bee8d607a8908";
 export const HARIBOT_BADGES_URL = "https://www.notion.so/27bc5d8d20d0809dafaff2c30a923272";
+export const HARIBOT_SHOP_URL = "https://www.notion.so/27bc5d8d20d0800ba21cf69731b29a88";
 export const DAILY_CHECKIN_XP = 10;
 
 const HARIBOT_QUESTS_DATA_SOURCE_ID = "27bc5d8d-20d0-808a-8c85-000b7c543c81";
 const HARIBOT_PROFILES_DATA_SOURCE_ID = "27bc5d8d-20d0-8005-bf88-000b02430521";
 const DAILY_CHECKIN_DATA_SOURCE_ID = "390c5d8d-20d0-80d6-b389-000bfdab88e1";
 const HARIBOT_BADGES_DATA_SOURCE_ID = "27bc5d8d-20d0-808b-a1a9-000b9a6459dd";
+const HARIBOT_SHOP_DATA_SOURCE_ID = "27bc5d8d-20d0-8008-a5ba-000b2eceede2";
 const PROFILE_DAILY_CHECKIN_FALLBACK = "Daily Check in\u00a0";
 const PROFILE_BADGES_PROPERTY = "Rewards / Badges";
+const PROFILE_BOUGHT_ITEMS_PROPERTY = "Bought Items";
 
 const CACHE_TTL_MS = 30_000;
 const ARTWORK_CACHE_TTL_MS = 5 * 60_000;
@@ -42,7 +46,7 @@ export interface HaribotQuest {
   difficulty: string;
   xp: number | null;
   gold: number | null;
-  rewardText: string | null;
+  rewardText: string;
   guilds: string[];
   expiresAt: string | null;
   expiresAtTimestamp: number | null;
@@ -62,13 +66,14 @@ export interface HaribotProfile {
   recentQuestIds: string[];
   dailyCheckinIds: string[];
   badgeIds: string[];
+  boughtItemIds: string[];
   url: string;
 }
 
 export interface HaribotBadge {
   id: string;
   title: string;
-  amountText: string | null;
+  amountText: string;
   deductible: number | null;
   requirements: string[];
   claimedByIds: string[];
@@ -98,6 +103,46 @@ export type BadgeClaimResult =
   | { status: "profile_not_found" }
   | { status: "duplicate_profiles"; count: number }
   | { status: "invalid_cost"; badge: HaribotBadge };
+
+export interface HaribotShopItem {
+  id: string;
+  title: string;
+  amountText: string;
+  deductible: number | null;
+  stock: number | null;
+  itemTypes: string[];
+  requirements: string[];
+  boughtByIds: string[];
+  petUrl: string | null;
+  petExpiryTime: string | null;
+  coverUrl: string | null;
+  url: string;
+}
+
+export type ShopViewMode = "available" | "bought" | "all";
+
+export type ShopPurchaseResult =
+  | {
+      status: "ok";
+      item: HaribotShopItem;
+      profileName: string;
+      previousGold: number;
+      deductedGold: number;
+      remainingGold: number;
+    }
+  | { status: "already_bought"; item: HaribotShopItem; profileName: string }
+  | { status: "out_of_stock"; item: HaribotShopItem; profileName: string }
+  | {
+      status: "insufficient_gold";
+      item: HaribotShopItem;
+      profileName: string;
+      currentGold: number;
+      requiredGold: number;
+    }
+  | { status: "companion_unsupported"; item: HaribotShopItem }
+  | { status: "profile_not_found" }
+  | { status: "duplicate_profiles"; count: number }
+  | { status: "invalid_cost"; item: HaribotShopItem };
 
 export interface DailyCheckinEntry {
   id: string;
@@ -134,8 +179,11 @@ const questsCache = createTtlCache<HaribotQuest[]>(CACHE_TTL_MS);
 const leaderboardCache = createTtlCache<HaribotProfile[]>(CACHE_TTL_MS);
 const badgesCache = createTtlCache<HaribotBadge[]>(CACHE_TTL_MS);
 const badgeArtworkCache = new Map<string, { url: string | null; expiresAt: number }>();
+const shopCache = createTtlCache<HaribotShopItem[]>(CACHE_TTL_MS);
+const shopArtworkCache = new Map<string, { url: string | null; expiresAt: number }>();
 const checkinLocks = new Map<string, Promise<void>>();
 const badgeClaimLocks = new Map<string, Promise<void>>();
+const shopPurchaseLocks = new Map<string, Promise<void>>();
 
 function withLock<T>(
   locks: Map<string, Promise<void>>,
@@ -219,19 +267,17 @@ function parseQuestPage(page: PageObjectResponse): HaribotQuest {
 
   const xp = extractNumber(findProperty(props, ["XP Amount"]));
   const gold = extractNumber(findProperty(props, ["Gold Amount"]));
-  const rewardText =
-    ["XP Reward", "Gold Reward", "Mana Reward"]
-      .map((name) => extractText(findProperty(props, [name])))
-      .filter(Boolean)
-      .join(" + ") || null;
+  const rewardText = ["XP Reward", "Gold Reward", "Mana Reward"]
+    .map((name) => extractText(findProperty(props, [name])))
+    .filter(Boolean)
+    .join(" + ");
 
   const { expiresAt, expiresAtTimestamp } = parseExpiration(page);
 
   return {
     id: page.id,
     title: extractTitle(props, "Untitled Quest").slice(0, 100),
-    description:
-      description || "No description provided. Open the quest in Notion for full details.",
+    description: description || "No description provided. Open the quest in Notion for details.",
     difficulty,
     guilds,
     xp,
@@ -272,14 +318,15 @@ function parseProfilePage(page: PageObjectResponse): HaribotProfile {
     ),
     dailyCheckinIds: extractRelationIds(findProperty(props, ["Daily Check in"])),
     badgeIds: extractRelationIds(findProperty(props, ["Rewards / Badges"])),
+    boughtItemIds: extractRelationIds(findProperty(props, ["Bought Items"])),
     url: page.url,
   };
 }
 
 function extractPageCoverUrl(page: PageObjectResponse): string | null {
   if (!page.cover) return null;
-  if (page.cover.type === "external") return page.cover.external.url || null;
-  if (page.cover.type === "file") return page.cover.file.url || null;
+  if (page.cover.type === "external") return page.cover.external.url;
+  if (page.cover.type === "file") return page.cover.file.url;
   return null;
 }
 
@@ -288,10 +335,29 @@ function parseBadgePage(page: PageObjectResponse): HaribotBadge {
   return {
     id: page.id,
     title: extractTitle(props, "Untitled Badge").slice(0, 100),
-    amountText: extractText(findProperty(props, ["Amount"])) || null,
+    amountText: extractText(findProperty(props, ["Amount"])),
     deductible: extractNumber(findProperty(props, ["Deductible"])),
     requirements: extractMultiSelect(findProperty(props, ["Requirements"])),
     claimedByIds: extractPeopleIds(findProperty(props, ["Claimed by:"])),
+    coverUrl: extractPageCoverUrl(page),
+    url: page.url,
+  };
+}
+
+function parseShopItemPage(page: PageObjectResponse): HaribotShopItem {
+  const props = page.properties;
+  const petAsset = extractFirstFileAsset(findProperty(props, ["Pet"]));
+  return {
+    id: page.id,
+    title: extractTitle(props, "Untitled Item").slice(0, 100),
+    amountText: extractText(findProperty(props, ["Amount"])),
+    deductible: extractNumber(findProperty(props, ["Deductible"])),
+    stock: extractNumber(findProperty(props, ["Stock"])),
+    itemTypes: extractMultiSelect(findProperty(props, ["Item Type"])),
+    requirements: extractMultiSelect(findProperty(props, ["Requirements"])),
+    boughtByIds: extractPeopleIds(findProperty(props, ["Bought by:"])),
+    petUrl: petAsset?.url ?? null,
+    petExpiryTime: petAsset?.expiryTime ?? null,
     coverUrl: extractPageCoverUrl(page),
     url: page.url,
   };
@@ -348,7 +414,10 @@ export function filterQuests(
   const today = filters.expiredOnly !== undefined ? manilaDate(new Date(now)) : "";
 
   const filtered = quests.filter((quest) => {
-    if (filters.expiredOnly !== undefined && isQuestExpired(quest, now, today) !== filters.expiredOnly) {
+    if (
+      filters.expiredOnly !== undefined &&
+      isQuestExpired(quest, now, today) !== filters.expiredOnly
+    ) {
       return false;
     }
     if (guildLower && !quest.guilds.some((g) => g.toLowerCase() === guildLower)) {
@@ -371,7 +440,11 @@ export function filterQuests(
       if (a.expiresAt && b.expiresAt && a.expiresAt !== b.expiresAt) {
         return b.expiresAt.localeCompare(a.expiresAt);
       }
-      if (a.expiresAtTimestamp !== null && b.expiresAtTimestamp !== null && a.expiresAtTimestamp !== b.expiresAtTimestamp) {
+      if (
+        a.expiresAtTimestamp !== null &&
+        b.expiresAtTimestamp !== null &&
+        a.expiresAtTimestamp !== b.expiresAtTimestamp
+      ) {
         return b.expiresAtTimestamp - a.expiresAtTimestamp;
       }
       return a.title.localeCompare(b.title);
@@ -439,10 +512,7 @@ export function hasUserCheckedIn(
   return profile.dailyCheckinIds.includes(entry.id);
 }
 
-export function parseBadgeViewMode(
-  value: string | null,
-  hasLinkedAccount: boolean,
-): BadgeViewMode {
+export function parseBadgeViewMode(value: string | null, hasLinkedAccount: boolean): BadgeViewMode {
   if (!hasLinkedAccount) return "all";
   if (value === "available" || value === "claimed" || value === "all") return value;
   return "available";
@@ -471,6 +541,51 @@ export function filterBadges(
   return badges.filter((badge) => {
     const claimed = isBadgeClaimedByUser(badge, options.notionUserId, options.profile);
     return options.mode === "claimed" ? claimed : !claimed;
+  });
+}
+
+export function isShopItemCompanion(item: Pick<HaribotShopItem, "itemTypes">): boolean {
+  return item.itemTypes.some((type) => type.trim().toLowerCase() === "companion");
+}
+
+export function isShopItemOutOfStock(item: Pick<HaribotShopItem, "itemTypes" | "stock">): boolean {
+  if (item.itemTypes.some((type) => type.trim().toLowerCase() === "out of stock")) {
+    return true;
+  }
+  return item.stock !== null && item.stock <= 0;
+}
+
+export function parseShopViewMode(value: string | null, hasLinkedAccount: boolean): ShopViewMode {
+  if (!hasLinkedAccount) return "all";
+  if (value === "available" || value === "bought" || value === "all") return value;
+  return "available";
+}
+
+export function isShopItemBoughtByUser(
+  item: HaribotShopItem,
+  notionUserId?: string | null,
+  profile?: HaribotProfile | null,
+): boolean {
+  if (notionUserId && item.boughtByIds.includes(notionUserId)) return true;
+  if (!profile) return false;
+  if (profile.boughtItemIds.includes(item.id)) return true;
+  return item.boughtByIds.some((id) => profile.notionUserIds.includes(id));
+}
+
+export function filterShopItems(
+  items: HaribotShopItem[],
+  options: {
+    mode: ShopViewMode;
+    notionUserId?: string | null;
+    profile?: HaribotProfile | null;
+  },
+): HaribotShopItem[] {
+  const merchItems = items.filter((item) => !isShopItemCompanion(item));
+  if (options.mode === "all") return merchItems;
+  return merchItems.filter((item) => {
+    const bought = isShopItemBoughtByUser(item, options.notionUserId, options.profile);
+    if (options.mode === "bought") return bought;
+    return !bought && !isShopItemOutOfStock(item);
   });
 }
 
@@ -636,7 +751,10 @@ export async function fetchBadgeArtworkUrl(
 
       if (block.image.type === "external") {
         const url = block.image.external.url || null;
-        badgeArtworkCache.set(badge.id, { url, expiresAt: now + ARTWORK_CACHE_TTL_MS });
+        badgeArtworkCache.set(badge.id, {
+          url,
+          expiresAt: now + ARTWORK_CACHE_TTL_MS,
+        });
         return url;
       }
 
@@ -656,7 +774,10 @@ export async function fetchBadgeArtworkUrl(
     }
 
     const fallback = badge.coverUrl ?? null;
-    badgeArtworkCache.set(badge.id, { url: fallback, expiresAt: now + ARTWORK_CACHE_TTL_MS });
+    badgeArtworkCache.set(badge.id, {
+      url: fallback,
+      expiresAt: now + ARTWORK_CACHE_TTL_MS,
+    });
     return fallback;
   } catch (error) {
     console.warn(`Failed to load artwork for badge ${badge.id}:`, error);
@@ -699,10 +820,7 @@ export function performBadgeClaim(
       findProperty(freshBadgePage.properties, ["Claimed by:"]),
     );
 
-    if (
-      existingClaimedByIds.includes(notionUserId) ||
-      existingProfileBadgeIds.includes(badgeId)
-    ) {
+    if (existingClaimedByIds.includes(notionUserId) || existingProfileBadgeIds.includes(badgeId)) {
       return { status: "already_claimed", badge, profileName };
     }
 
@@ -711,8 +829,7 @@ export function performBadgeClaim(
     }
 
     const previousMana = extractNumber(findProperty(profileProps, ["Mana"])) ?? 0;
-    const previousDeductedMana =
-      extractNumber(findProperty(profileProps, ["Deducted Mana"])) ?? 0;
+    const previousDeductedMana = extractNumber(findProperty(profileProps, ["Deducted Mana"])) ?? 0;
 
     if (previousMana < badge.deductible) {
       return {
@@ -785,6 +902,278 @@ export function performBadgeClaim(
       previousMana,
       deductedMana: badge.deductible,
       remainingMana: previousMana - badge.deductible,
+    };
+  });
+}
+
+export async function fetchAllShopItems(
+  notion: NotionClient,
+  bypassCache = false,
+): Promise<HaribotShopItem[]> {
+  if (!bypassCache) {
+    const cached = shopCache.get();
+    if (cached) return cached;
+  }
+
+  const pages = await queryAllPages(notion, HARIBOT_SHOP_DATA_SOURCE_ID);
+  const items = pages.map(parseShopItemPage).sort((a, b) => {
+    if (a.deductible !== null && b.deductible !== null && a.deductible !== b.deductible) {
+      return a.deductible - b.deductible;
+    }
+    if (a.deductible !== null) return -1;
+    if (b.deductible !== null) return 1;
+    return a.title.localeCompare(b.title);
+  });
+
+  shopCache.set(items);
+  return items;
+}
+
+export async function fetchShopItemArtworkUrl(
+  notion: NotionClient,
+  item: Pick<HaribotShopItem, "id" | "petUrl" | "petExpiryTime" | "coverUrl">,
+  bypassCache = false,
+): Promise<string | null> {
+  const now = Date.now();
+  if (!bypassCache) {
+    const cached = shopArtworkCache.get(item.id);
+    if (cached && cached.expiresAt > now) {
+      return cached.url;
+    }
+  }
+
+  const tryCacheAsset = (url: string | null, expiryTime: string | null): boolean => {
+    if (!url) return false;
+    if (!expiryTime) {
+      shopArtworkCache.set(item.id, { url, expiresAt: now + ARTWORK_CACHE_TTL_MS });
+      return true;
+    }
+    const expiryMs = Date.parse(expiryTime);
+    if (Number.isNaN(expiryMs)) {
+      return false;
+    }
+    const expiresAt = Math.min(now + ARTWORK_CACHE_TTL_MS, expiryMs - ARTWORK_EXPIRY_BUFFER_MS);
+    if (expiresAt > now) {
+      shopArtworkCache.set(item.id, { url, expiresAt });
+      return true;
+    }
+    return false;
+  };
+
+  // Priority 1: Pet property (Files & media), refreshing page if signed URL is near expiry.
+  if (item.petUrl) {
+    if (tryCacheAsset(item.petUrl, item.petExpiryTime)) {
+      return item.petUrl;
+    }
+
+    try {
+      const freshPage = await notion.pages.retrieve({ page_id: item.id });
+      if (isFullPage(freshPage)) {
+        const freshPet = extractFirstFileAsset(findProperty(freshPage.properties, ["Pet"]));
+        if (freshPet && tryCacheAsset(freshPet.url, freshPet.expiryTime)) {
+          return freshPet.url;
+        }
+      }
+    } catch (error) {
+      console.warn(`Failed to refresh Pet artwork for shop item ${item.id}:`, error);
+    }
+  }
+
+  // Priority 2: First image block in page body.
+  try {
+    const response = await notion.blocks.children.list({
+      block_id: item.id,
+      page_size: 20,
+    });
+
+    for (const block of response.results) {
+      if (!isFullBlock(block) || block.type !== "image") continue;
+
+      if (block.image.type === "external") {
+        const url = block.image.external.url || null;
+        shopArtworkCache.set(item.id, {
+          url,
+          expiresAt: now + ARTWORK_CACHE_TTL_MS,
+        });
+        return url;
+      }
+
+      if (block.image.type === "file") {
+        const url = block.image.file.url || null;
+        const expiryMs = block.image.file.expiry_time
+          ? Date.parse(block.image.file.expiry_time)
+          : Number.NaN;
+        const expiresAt = Number.isNaN(expiryMs)
+          ? now + ARTWORK_CACHE_TTL_MS
+          : Math.min(now + ARTWORK_CACHE_TTL_MS, expiryMs - ARTWORK_EXPIRY_BUFFER_MS);
+        if (expiresAt > now) {
+          shopArtworkCache.set(item.id, { url, expiresAt });
+        }
+        return url;
+      }
+    }
+
+    // Priority 3: Page cover fallback.
+    const fallback = item.coverUrl ?? null;
+    shopArtworkCache.set(item.id, {
+      url: fallback,
+      expiresAt: now + ARTWORK_CACHE_TTL_MS,
+    });
+    return fallback;
+  } catch (error) {
+    console.warn(`Failed to load artwork for shop item ${item.id}:`, error);
+    return item.coverUrl ?? null;
+  }
+}
+
+export function performShopPurchase(
+  notion: NotionClient,
+  itemId: string,
+  notionUserId: string,
+  fallbackName: string,
+): Promise<ShopPurchaseResult> {
+  return withLocks(shopPurchaseLocks, [`shop:${itemId}`, `user:${notionUserId}`], async () => {
+    const [freshProfiles, freshItemPage] = await Promise.all([
+      findProfilesByNotionUserId(notion, notionUserId),
+      notion.pages.retrieve({ page_id: itemId }),
+    ]);
+
+    if (freshProfiles.length === 0) {
+      return { status: "profile_not_found" };
+    }
+    if (freshProfiles.length > 1) {
+      return { status: "duplicate_profiles", count: freshProfiles.length };
+    }
+    if (!isFullPage(freshItemPage)) {
+      throw new Error("Could not retrieve the latest shop item from Notion.");
+    }
+
+    const freshProfilePage = freshProfiles[0]!;
+    const profileProps = freshProfilePage.properties;
+    const item = parseShopItemPage(freshItemPage);
+
+    if (isShopItemCompanion(item)) {
+      return { status: "companion_unsupported", item };
+    }
+
+    const profileName = extractText(findProperty(profileProps, ["Name"])) || fallbackName;
+    const boughtItemsPropKey =
+      findPropertyKey(profileProps, ["Bought Items"]) ?? PROFILE_BOUGHT_ITEMS_PROPERTY;
+
+    const existingProfileBoughtItemIds = extractRelationIds(profileProps[boughtItemsPropKey]);
+    const existingBoughtByIds = extractPeopleIds(
+      findProperty(freshItemPage.properties, ["Bought by:"]),
+    );
+
+    if (
+      existingBoughtByIds.includes(notionUserId) ||
+      existingProfileBoughtItemIds.includes(itemId)
+    ) {
+      return { status: "already_bought", item, profileName };
+    }
+
+    if (isShopItemOutOfStock(item)) {
+      return { status: "out_of_stock", item, profileName };
+    }
+
+    if (item.deductible === null || item.deductible < 0) {
+      return { status: "invalid_cost", item };
+    }
+
+    const previousGold = extractNumber(findProperty(profileProps, ["Current Gold", "Gold"])) ?? 0;
+    const previousDeductedGold = extractNumber(findProperty(profileProps, ["Deducted Gold"])) ?? 0;
+
+    if (previousGold < item.deductible) {
+      return {
+        status: "insufficient_gold",
+        item,
+        profileName,
+        currentGold: previousGold,
+        requiredGold: item.deductible,
+      };
+    }
+
+    const mergedProfileBoughtItemIds = Array.from(
+      new Set([...existingProfileBoughtItemIds, itemId]),
+    );
+    const mergedBoughtByIds = Array.from(new Set([...existingBoughtByIds, notionUserId]));
+    const nextStock = item.stock !== null ? Math.max(0, item.stock - 1) : null;
+    const shouldMarkOutOfStock =
+      nextStock === 0 && !item.itemTypes.some((t) => t.trim().toLowerCase() === "out of stock");
+    const nextItemTypes = shouldMarkOutOfStock
+      ? [...item.itemTypes, "Out of Stock"]
+      : item.itemTypes;
+
+    // Mirror performBadgeClaim: write Deducted Gold and let Notion's automation update Current Gold.
+    const profileUpdate: NonNullable<UpdatePageParameters["properties"]> = {
+      [boughtItemsPropKey]: {
+        relation: mergedProfileBoughtItemIds.map((id) => ({ id })),
+      },
+    };
+    if (item.deductible > 0) {
+      profileUpdate["Deducted Gold"] = { number: item.deductible };
+    }
+
+    await notion.pages.update({
+      page_id: freshProfilePage.id,
+      properties: profileUpdate,
+    });
+
+    try {
+      const shopUpdate: NonNullable<UpdatePageParameters["properties"]> = {
+        "Bought by:": {
+          people: mergedBoughtByIds.map((id) => ({ id })),
+        },
+      };
+      if (nextStock !== null) {
+        shopUpdate["Stock"] = { number: nextStock };
+        if (shouldMarkOutOfStock) {
+          shopUpdate["Item Type"] = {
+            multi_select: nextItemTypes.map((name) => ({ name })),
+          };
+        }
+      }
+
+      await notion.pages.update({
+        page_id: itemId,
+        properties: shopUpdate,
+      });
+    } catch (error) {
+      // Best-effort rollback of the profile update if recording the purchase on the item fails.
+      try {
+        const rollbackUpdate: NonNullable<UpdatePageParameters["properties"]> = {
+          [boughtItemsPropKey]: {
+            relation: existingProfileBoughtItemIds.map((id) => ({ id })),
+          },
+        };
+        if (item.deductible > 0) {
+          rollbackUpdate["Deducted Gold"] = { number: previousDeductedGold };
+        }
+        await notion.pages.update({
+          page_id: freshProfilePage.id,
+          properties: rollbackUpdate,
+        });
+      } catch (rollbackError) {
+        console.error("Failed to roll back Haribot profile shop purchase update:", rollbackError);
+      }
+      throw error;
+    }
+
+    shopCache.clear();
+    leaderboardCache.clear();
+
+    return {
+      status: "ok",
+      item: {
+        ...item,
+        boughtByIds: mergedBoughtByIds,
+        stock: nextStock,
+        itemTypes: nextItemTypes,
+      },
+      profileName,
+      previousGold,
+      deductedGold: item.deductible,
+      remainingGold: previousGold - item.deductible,
     };
   });
 }

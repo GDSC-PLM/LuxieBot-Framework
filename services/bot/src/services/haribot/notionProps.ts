@@ -178,3 +178,18 @@ export function extractTitle(properties: NotionProperties, fallback = "Untitled"
   }
   return fallback;
 }
+
+export function extractFirstFileAsset(
+  prop: NotionProperty | undefined,
+): { url: string; expiryTime: string | null } | null {
+  if (!prop || prop.type !== "files") return null;
+  for (const file of prop.files) {
+    if (file.type === "external" && file.external.url) {
+      return { url: file.external.url, expiryTime: null };
+    }
+    if (file.type === "file" && file.file.url) {
+      return { url: file.file.url, expiryTime: file.file.expiry_time ?? null };
+    }
+  }
+  return null;
+}

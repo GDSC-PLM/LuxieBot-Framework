@@ -2,25 +2,34 @@ import { describe, expect, test } from "bun:test";
 import type { Client as NotionClient } from "@notionhq/client";
 import {
   fetchAllBadges,
+  fetchAllShopItems,
   fetchBadgeArtworkUrl,
   fetchProfileForNotionUser,
+  fetchShopItemArtworkUrl,
   fetchTodayCheckin,
   filterAndSortProfiles,
   filterBadges,
   filterExpiringQuests,
   filterQuests,
+  filterShopItems,
   findProfileForNotionUser,
   findQuest,
   getUniqueGuilds,
   hasUserCheckedIn,
   isBadgeClaimedByUser,
   isQuestExpired,
+  isShopItemBoughtByUser,
+  isShopItemCompanion,
+  isShopItemOutOfStock,
   parseBadgeViewMode,
+  parseShopViewMode,
   performBadgeClaim,
   performDailyCheckin,
+  performShopPurchase,
   type HaribotBadge,
   type HaribotProfile,
   type HaribotQuest,
+  type HaribotShopItem,
 } from "@/services/haribot/HaribotService";
 import {
   HARIBOT_CUSTOM_IDS,
@@ -32,7 +41,11 @@ import {
   buildLeaderboardContainer,
   buildQuestBoardContainer,
   buildQuestDetailContainer,
+  buildShopCatalogContainer,
+  buildShopDetailContainer,
+  buildShopPurchaseResultContainer,
   resolveBadgeClaimEligibility,
+  resolveShopPurchaseEligibility,
 } from "@/services/haribot/views";
 import { resolvePaginationPage } from "@/utils/discordV2";
 
@@ -67,6 +80,7 @@ function makeProfile(overrides: Partial<HaribotProfile> = {}): HaribotProfile {
     recentQuestIds: [],
     dailyCheckinIds: [],
     badgeIds: [],
+    boughtItemIds: [],
     url: "https://notion.so/p-1",
     ...overrides,
   };
@@ -82,6 +96,24 @@ function makeBadge(overrides: Partial<HaribotBadge> = {}): HaribotBadge {
     claimedByIds: [],
     coverUrl: null,
     url: "https://notion.so/b-1",
+    ...overrides,
+  };
+}
+
+function makeShopItem(overrides: Partial<HaribotShopItem> = {}): HaribotShopItem {
+  return {
+    id: "s-1",
+    title: "Notion Sticker",
+    amountText: "💰 1000 Gold",
+    deductible: 1000,
+    stock: 5,
+    itemTypes: ["Swags"],
+    requirements: ["Gold Required"],
+    boughtByIds: [],
+    petUrl: null,
+    petExpiryTime: null,
+    coverUrl: null,
+    url: "https://notion.so/s-1",
     ...overrides,
   };
 }
@@ -1356,5 +1388,777 @@ describe("performBadgeClaim", () => {
     expect(mock.state.profiles["prof-b"]?.badgeIds).toEqual(["b-100"]);
     expect(mock.state.profiles["prof-b"]?.deductedMana).toBe(100);
     expect(mock.state.badges["b-100"]?.claimedByIds).toEqual(["u-b"]);
+  });
+});
+
+describe("Haribot Shop helpers and fetching", () => {
+  test("parseShopViewMode respects linked status and explicit choices", () => {
+    expect(parseShopViewMode(null, false)).toBe("all");
+    expect(parseShopViewMode("bought", false)).toBe("all");
+    expect(parseShopViewMode(null, true)).toBe("available");
+    expect(parseShopViewMode("available", true)).toBe("available");
+    expect(parseShopViewMode("bought", true)).toBe("bought");
+    expect(parseShopViewMode("all", true)).toBe("all");
+    expect(parseShopViewMode("invalid", true)).toBe("available");
+  });
+
+  test("isShopItemCompanion and isShopItemOutOfStock handle tags and stock semantics", () => {
+    expect(isShopItemCompanion(makeShopItem({ itemTypes: ["Companion", "Rare"] }))).toBe(true);
+    expect(isShopItemCompanion(makeShopItem({ itemTypes: ["companion"] }))).toBe(true);
+    expect(isShopItemCompanion(makeShopItem({ itemTypes: ["Swags"] }))).toBe(false);
+
+    expect(isShopItemOutOfStock(makeShopItem({ stock: null, itemTypes: ["Swags"] }))).toBe(false);
+    expect(isShopItemOutOfStock(makeShopItem({ stock: 3, itemTypes: ["Swags"] }))).toBe(false);
+    expect(isShopItemOutOfStock(makeShopItem({ stock: 0, itemTypes: ["Swags"] }))).toBe(true);
+    expect(
+      isShopItemOutOfStock(makeShopItem({ stock: 5, itemTypes: ["Swags", "Out of Stock"] })),
+    ).toBe(true);
+    expect(
+      isShopItemOutOfStock(makeShopItem({ stock: null, itemTypes: ["out of stock"] })),
+    ).toBe(true);
+  });
+
+  test("isShopItemBoughtByUser and filterShopItems exclude companions and handle modes", () => {
+    const profile = makeProfile({ notionUserIds: ["u-1", "u-alt"], boughtItemIds: ["s-rel"] });
+    const items = [
+      makeShopItem({ id: "s-open", stock: 2 }),
+      makeShopItem({ id: "s-unlimited", stock: null }),
+      makeShopItem({ id: "s-oos-zero", stock: 0 }),
+      makeShopItem({ id: "s-oos-tag", stock: 5, itemTypes: ["Swags", "Out of Stock"] }),
+      makeShopItem({ id: "s-people", boughtByIds: ["u-1"] }),
+      makeShopItem({ id: "s-alt", boughtByIds: ["u-alt"] }),
+      makeShopItem({ id: "s-rel", boughtByIds: [] }),
+      makeShopItem({ id: "s-companion", itemTypes: ["Companion", "Rare"], stock: null }),
+    ];
+
+    expect(isShopItemBoughtByUser(items[4]!, "u-1", profile)).toBe(true);
+    expect(isShopItemBoughtByUser(items[5]!, null, profile)).toBe(true);
+    expect(isShopItemBoughtByUser(items[6]!, "u-1", profile)).toBe(true);
+    expect(isShopItemBoughtByUser(items[0]!, "u-1", profile)).toBe(false);
+
+    expect(
+      filterShopItems(items, { mode: "all", notionUserId: "u-1", profile }).map((i) => i.id),
+    ).toEqual(["s-open", "s-unlimited", "s-oos-zero", "s-oos-tag", "s-people", "s-alt", "s-rel"]);
+    expect(
+      filterShopItems(items, { mode: "available", notionUserId: "u-1", profile }).map((i) => i.id),
+    ).toEqual(["s-open", "s-unlimited"]);
+    expect(
+      filterShopItems(items, { mode: "bought", notionUserId: "u-1", profile }).map((i) => i.id),
+    ).toEqual(["s-people", "s-alt", "s-rel"]);
+  });
+
+  test("fetchAllShopItems parses schema including Pet file and sorts ascending", async () => {
+    const makeShopPage = (
+      id: string,
+      title: string,
+      deductible: number | null,
+      stock: number | null,
+      itemTypes: string[],
+      petFile: { type: "external"; external: { url: string } } | { type: "file"; file: { url: string; expiry_time: string } } | null = null,
+      coverUrl: string | null = null,
+    ) => ({
+      object: "page",
+      id,
+      url: `https://notion.so/${id}`,
+      cover: coverUrl ? { type: "external", external: { url: coverUrl } } : null,
+      properties: {
+        Name: { type: "title", title: [{ type: "text", plain_text: title }] },
+        Amount: {
+          type: "rich_text",
+          rich_text: [{ type: "text", plain_text: deductible !== null ? `💰 ${deductible} Gold` : "" }],
+        },
+        Deductible: { type: "number", number: deductible },
+        Stock: { type: "number", number: stock },
+        "Item Type": {
+          type: "multi_select",
+          multi_select: itemTypes.map((name) => ({ name })),
+        },
+        Requirements: { type: "select", select: { name: "Gold Required" } },
+        "Bought by:": { type: "people", people: [] },
+        Pet: { type: "files", files: petFile ? [petFile] : [] },
+      },
+    });
+
+    const expiry = new Date(Date.now() + 60 * 60_000).toISOString();
+    const notion = {
+      dataSources: {
+        async query() {
+          return {
+            has_more: false,
+            next_cursor: null,
+            results: [
+              makeShopPage("s-null-z", "Zeta Merch", null, null, ["Swags"]),
+              makeShopPage("s-8000", "Totebag", 8000, null, ["Swags"], null, "https://example.com/tote-cover.png"),
+              makeShopPage(
+                "s-2500",
+                "Fundyboo Companion",
+                2500,
+                null,
+                ["Companion", "Rare"],
+                { type: "file", file: { url: "https://files.notion.so/fundy.gif", expiry_time: expiry } },
+              ),
+              makeShopPage("s-1000", "Notion Sticker", 1000, 10, ["Swags"]),
+            ],
+          };
+        },
+      },
+    } as unknown as NotionClient;
+
+    const items = await fetchAllShopItems(notion, true);
+    expect(items.map((i) => i.id)).toEqual(["s-1000", "s-2500", "s-8000", "s-null-z"]);
+    expect(items[0]?.stock).toBe(10);
+    expect(items[1]).toMatchObject({
+      id: "s-2500",
+      itemTypes: ["Companion", "Rare"],
+      requirements: ["Gold Required"],
+      petUrl: "https://files.notion.so/fundy.gif",
+      petExpiryTime: expiry,
+    });
+    expect(items[2]?.coverUrl).toBe("https://example.com/tote-cover.png");
+    expect(items[3]?.stock).toBeNull();
+  });
+
+  test("fetchShopItemArtworkUrl enforces Pet -> body image -> cover priority and refreshes expired Pet", async () => {
+    let blocksCalled = false;
+    const extPetNotion = {
+      pages: { async retrieve() { throw new Error("Should not refresh valid external Pet"); } },
+      blocks: { children: { async list() { blocksCalled = true; return { results: [] }; } } },
+    } as unknown as NotionClient;
+    expect(
+      await fetchShopItemArtworkUrl(
+        extPetNotion,
+        {
+          id: "shop-art-pet-ext",
+          petUrl: "https://example.com/pet.gif",
+          petExpiryTime: null,
+          coverUrl: "https://example.com/cover.png",
+        },
+        true,
+      ),
+    ).toBe("https://example.com/pet.gif");
+    expect(blocksCalled).toBe(false);
+
+    const freshExpiry = new Date(Date.now() + 60 * 60_000).toISOString();
+    const expiredPetNotion = {
+      pages: {
+        async retrieve() {
+          return {
+            object: "page",
+            id: "shop-art-pet-refresh",
+            url: "https://notion.so/shop-art-pet-refresh",
+            properties: {
+              Pet: {
+                type: "files",
+                files: [
+                  {
+                    type: "file",
+                    file: {
+                      url: "https://files.notion.so/fresh-pet.gif",
+                      expiry_time: freshExpiry,
+                    },
+                  },
+                ],
+              },
+            },
+          };
+        },
+      },
+      blocks: { children: { async list() { return { results: [] }; } } },
+    } as unknown as NotionClient;
+    expect(
+      await fetchShopItemArtworkUrl(
+        expiredPetNotion,
+        {
+          id: "shop-art-pet-refresh",
+          petUrl: "https://files.notion.so/stale-pet.gif",
+          petExpiryTime: new Date(Date.now() - 10_000).toISOString(),
+          coverUrl: "https://example.com/cover.png",
+        },
+        true,
+      ),
+    ).toBe("https://files.notion.so/fresh-pet.gif");
+
+    const bodyFallbackNotion = {
+      pages: { async retrieve() { throw new Error("refresh failed"); } },
+      blocks: {
+        children: {
+          async list() {
+            return {
+              results: [
+                {
+                  object: "block",
+                  id: "blk-img",
+                  type: "image",
+                  image: { type: "external", external: { url: "https://example.com/body.png" } },
+                },
+              ],
+            };
+          },
+        },
+      },
+    } as unknown as NotionClient;
+    expect(
+      await fetchShopItemArtworkUrl(
+        bodyFallbackNotion,
+        {
+          id: "shop-art-body",
+          petUrl: null,
+          petExpiryTime: null,
+          coverUrl: "https://example.com/cover.png",
+        },
+        true,
+      ),
+    ).toBe("https://example.com/body.png");
+
+    const coverFallbackNotion = {
+      blocks: { children: { async list() { return { results: [] }; } } },
+    } as unknown as NotionClient;
+    expect(
+      await fetchShopItemArtworkUrl(
+        coverFallbackNotion,
+        {
+          id: "shop-art-cover",
+          petUrl: null,
+          petExpiryTime: null,
+          coverUrl: "https://example.com/cover.png",
+        },
+        true,
+      ),
+    ).toBe("https://example.com/cover.png");
+
+    const errorNotion = {
+      blocks: {
+        children: {
+          async list() {
+            throw new Error("Blocks API down");
+          },
+        },
+      },
+    } as unknown as NotionClient;
+    expect(
+      await fetchShopItemArtworkUrl(
+        errorNotion,
+        {
+          id: "shop-art-err",
+          petUrl: null,
+          petExpiryTime: null,
+          coverUrl: "https://example.com/err-cover.png",
+        },
+        true,
+      ),
+    ).toBe("https://example.com/err-cover.png");
+  });
+});
+
+describe("Haribot Shop views", () => {
+  test("buildShopCatalogContainer renders toggle, status emojis, stock suffixes, and empty states", () => {
+    const profile = makeProfile({ gold: 2000, notionUserIds: ["u-1"], boughtItemIds: ["s-bought"] });
+    const items = [
+      makeShopItem({ id: "s-ok", title: "Notion Sticker", deductible: 1000, stock: 5 }),
+      makeShopItem({ id: "s-expensive", title: "Totebag", deductible: 8000, stock: null }),
+      makeShopItem({ id: "s-oos", title: "Keychain", deductible: 500, stock: 0 }),
+      makeShopItem({ id: "s-bought", title: "Pin", deductible: 500, stock: 2 }),
+    ];
+
+    const catalog = JSON.stringify(
+      buildShopCatalogContainer(items, 0, {
+        mode: "available",
+        linkedDisplayName: "Alice",
+        notionUserId: "u-1",
+        profile,
+        canToggleView: true,
+      }).toJSON(),
+    );
+    expect(catalog).toContain("[**Fundyboo Shop**](");
+    expect(catalog).toContain("*Alice, you have 🪙 **2,000 Gold***");
+    expect(catalog).toContain("🔓 **[Notion Sticker](");
+    expect(catalog).toContain("• 📦 5 left");
+    expect(catalog).toContain("🔒 **[Totebag](");
+    expect(catalog).toContain("🚫 **[Keychain](");
+    expect(catalog).toContain("• 🚫 Out of Stock");
+    expect(catalog).toContain("🛍️ **[Pin](");
+    expect(catalog).toContain(HARIBOT_CUSTOM_IDS.shopSelect);
+    expect(catalog).toContain(HARIBOT_CUSTOM_IDS.shopToggleView);
+    expect(catalog).toContain("Show Bought");
+
+    const emptyBought = JSON.stringify(
+      buildShopCatalogContainer([], 0, {
+        mode: "bought",
+        linkedDisplayName: "Alice",
+        profile,
+        canToggleView: true,
+      }).toJSON(),
+    );
+    expect(emptyBought).toContain("You haven't bought any shop items yet.");
+    expect(emptyBought).toContain("Show Available");
+  });
+
+  test("buildShopDetailContainer handles eligibility states, stock labels, and artwork gallery", () => {
+    const item = makeShopItem({ id: "s-1", title: "Notion Sticker", deductible: 1000, stock: 3 });
+    const profile = makeProfile({ gold: 2500 });
+
+    expect(
+      resolveShopPurchaseEligibility(item, {
+        hasLinkedAccount: true,
+        profile,
+        notionUserId: "u-1",
+      }),
+    ).toBe("eligible");
+
+    expect(
+      resolveShopPurchaseEligibility(makeShopItem({ stock: 0 }), {
+        hasLinkedAccount: true,
+        profile,
+        notionUserId: "u-1",
+      }),
+    ).toBe("out_of_stock");
+
+    const eligibleStr = JSON.stringify(
+      buildShopDetailContainer(item, {
+        artworkUrl: "https://example.com/sticker.png",
+        eligibility: "eligible",
+        currentGold: 2500,
+        includeBackButton: true,
+      }).toJSON(),
+    );
+    expect(eligibleStr).toContain("https://example.com/sticker.png");
+    expect(eligibleStr).toContain("3 in stock");
+    expect(eligibleStr).toContain("Ready to buy (Your Gold: 2,500 → 1,500)");
+    expect(eligibleStr).toContain(HARIBOT_CUSTOM_IDS.shopBack);
+    expect(eligibleStr).toContain(HARIBOT_CUSTOM_IDS.shopBuy);
+    expect(eligibleStr).toContain("Buy Item");
+
+    const unlimitedStr = JSON.stringify(
+      buildShopDetailContainer(makeShopItem({ stock: null }), {
+        eligibility: "insufficient_gold",
+        currentGold: 400,
+      }).toJSON(),
+    );
+    expect(unlimitedStr).toContain("Unlimited stock");
+    expect(unlimitedStr).toContain("Insufficient Gold (have 400, need 600 more).");
+
+    const oosStr = JSON.stringify(
+      buildShopDetailContainer(makeShopItem({ stock: 0 }), {
+        eligibility: "out_of_stock",
+      }).toJSON(),
+    );
+    expect(oosStr).toContain("Out of Stock");
+    expect(oosStr).toContain("currently out of stock");
+
+    const dupStr = JSON.stringify(
+      buildShopDetailContainer(item, {
+        eligibility: "duplicate_profiles",
+      }).toJSON(),
+    );
+    expect(dupStr).toContain("guildmaster");
+    expect(dupStr).not.toContain(HARIBOT_CUSTOM_IDS.shopBuy);
+  });
+
+  test("buildShopPurchaseResultContainer renders ok and all failure statuses", () => {
+    const item = makeShopItem({ id: "s-1", title: "Notion Sticker", deductible: 1000 });
+
+    const okStr = JSON.stringify(
+      buildShopPurchaseResultContainer(
+        {
+          status: "ok",
+          item,
+          profileName: "Alice",
+          previousGold: 2500,
+          deductedGold: 1000,
+          remainingGold: 1500,
+        },
+        { discordUserId: "disc-1", artworkUrl: "https://example.com/sticker.png" },
+      ).toJSON(),
+    );
+    expect(okStr).toContain("Item Purchased!");
+    expect(okStr).toContain("<@disc-1>");
+    expect(okStr).toContain("1,000 Gold spent");
+    expect(okStr).toContain("2,500 → 1,500 Gold");
+    expect(okStr).toContain("https://example.com/sticker.png");
+
+    expect(
+      JSON.stringify(
+        buildShopPurchaseResultContainer({
+          status: "already_bought",
+          item,
+          profileName: "Alice",
+        }).toJSON(),
+      ),
+    ).toContain("Already Bought");
+
+    expect(
+      JSON.stringify(
+        buildShopPurchaseResultContainer({
+          status: "out_of_stock",
+          item,
+          profileName: "Alice",
+        }).toJSON(),
+      ),
+    ).toContain("Out of Stock");
+
+    expect(
+      JSON.stringify(
+        buildShopPurchaseResultContainer({
+          status: "insufficient_gold",
+          item,
+          profileName: "Alice",
+          currentGold: 400,
+          requiredGold: 1000,
+        }).toJSON(),
+      ),
+    ).toContain("Insufficient Gold");
+
+    expect(
+      JSON.stringify(
+        buildShopPurchaseResultContainer({ status: "companion_unsupported", item }).toJSON(),
+      ),
+    ).toContain("Companion Purchases Coming Soon");
+
+    expect(
+      JSON.stringify(buildShopPurchaseResultContainer({ status: "profile_not_found" }).toJSON()),
+    ).toContain("Haribot Profile Not Found");
+
+    expect(
+      JSON.stringify(
+        buildShopPurchaseResultContainer({ status: "duplicate_profiles", count: 2 }).toJSON(),
+      ),
+    ).toContain("Duplicate Haribot Profiles Found");
+
+    expect(
+      JSON.stringify(buildShopPurchaseResultContainer({ status: "invalid_cost", item }).toJSON()),
+    ).toContain("Item Unavailable");
+  });
+});
+
+describe("performShopPurchase", () => {
+  function createShopMockNotion(
+    profiles: Record<
+      string,
+      {
+        userId: string;
+        name: string;
+        gold: number;
+        deductedGold?: number;
+        boughtItemIds: string[];
+      }
+    >,
+    items: Record<
+      string,
+      {
+        title: string;
+        deductible: number | null;
+        stock: number | null;
+        itemTypes: string[];
+        boughtByIds: string[];
+      }
+    >,
+    options: { simulateGoldAutomation?: boolean } = {},
+  ) {
+    const state = {
+      profiles: structuredClone(profiles),
+      items: structuredClone(items),
+      profileWrites: 0,
+      itemWrites: 0,
+      wroteGoldDirectly: false,
+      failNextItemUpdate: false,
+    };
+
+    const delay = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
+
+    const makeProfilePage = (pageId: string) => {
+      const p = state.profiles[pageId]!;
+      return {
+        object: "page",
+        id: pageId,
+        url: `https://notion.so/${pageId}`,
+        properties: {
+          Name: { type: "title", title: [{ type: "text", plain_text: p.name }] },
+          "Current Gold": { type: "number", number: p.gold },
+          "Deducted Gold": { type: "number", number: p.deductedGold ?? 0 },
+          "Bought Items": {
+            type: "relation",
+            relation: p.boughtItemIds.map((id) => ({ id })),
+          },
+          Person: { type: "people", people: [{ id: p.userId }] },
+        },
+      };
+    };
+
+    const makeItemPage = (pageId: string) => {
+      const item = state.items[pageId]!;
+      return {
+        object: "page",
+        id: pageId,
+        url: `https://notion.so/${pageId}`,
+        cover: null,
+        properties: {
+          Name: { type: "title", title: [{ type: "text", plain_text: item.title }] },
+          Amount: {
+            type: "rich_text",
+            rich_text: [
+              {
+                type: "text",
+                plain_text: item.deductible !== null ? `💰 ${item.deductible} Gold` : "",
+              },
+            ],
+          },
+          Deductible: { type: "number", number: item.deductible },
+          Stock: { type: "number", number: item.stock },
+          "Item Type": {
+            type: "multi_select",
+            multi_select: item.itemTypes.map((name) => ({ name })),
+          },
+          Requirements: { type: "select", select: { name: "Gold Required" } },
+          "Bought by:": {
+            type: "people",
+            people: item.boughtByIds.map((id) => ({ id })),
+          },
+          Pet: { type: "files", files: [] },
+        },
+      };
+    };
+
+    const notion = {
+      dataSources: {
+        async query(args: { filter: { property: string; people?: { contains: string } } }) {
+          await delay(10);
+          const targetUserId = args.filter.people?.contains;
+          const matches = Object.entries(state.profiles)
+            .filter(([, p]) => p.userId === targetUserId)
+            .map(([id]) => makeProfilePage(id));
+          return { results: matches };
+        },
+      },
+      pages: {
+        async retrieve(args: { page_id: string }) {
+          await delay(10);
+          if (args.page_id in state.items) return makeItemPage(args.page_id);
+          return makeProfilePage(args.page_id);
+        },
+        async update(args: { page_id: string; properties: Record<string, any> }) {
+          await delay(10);
+          if (args.page_id in state.profiles) {
+            state.profileWrites += 1;
+            const p = state.profiles[args.page_id]!;
+            if ("Current Gold" in args.properties || "Gold" in args.properties) {
+              state.wroteGoldDirectly = true;
+            }
+            if ("Deducted Gold" in args.properties) {
+              const nextDeducted = args.properties["Deducted Gold"].number;
+              const prevDeducted = p.deductedGold ?? 0;
+              p.deductedGold = nextDeducted;
+              if (options.simulateGoldAutomation) {
+                p.gold -= nextDeducted;
+                if (state.failNextItemUpdate === false && nextDeducted === prevDeducted) {
+                  p.gold += nextDeducted;
+                }
+              }
+            }
+            if ("Bought Items" in args.properties) {
+              p.boughtItemIds = args.properties["Bought Items"].relation.map(
+                (r: { id: string }) => r.id,
+              );
+            }
+            return makeProfilePage(args.page_id);
+          }
+
+          state.itemWrites += 1;
+          if (state.failNextItemUpdate) {
+            state.failNextItemUpdate = false;
+            throw new Error("Simulated Notion shop write failure");
+          }
+          const target = state.items[args.page_id]!;
+          if ("Bought by:" in args.properties) {
+            target.boughtByIds = args.properties["Bought by:"].people.map(
+              (person: { id: string }) => person.id,
+            );
+          }
+          if ("Stock" in args.properties) {
+            target.stock = args.properties.Stock.number;
+          }
+          if ("Item Type" in args.properties) {
+            target.itemTypes = args.properties["Item Type"].multi_select.map(
+              (opt: { name: string }) => opt.name,
+            );
+          }
+          return makeItemPage(args.page_id);
+        },
+      },
+    };
+
+    return { notion: notion as unknown as NotionClient, state };
+  }
+
+  test("buys unlimited and stocked merch without directly writing Current Gold, and marks Out of Stock at 0", async () => {
+    const mock = createShopMockNotion(
+      { "prof-1": { userId: "u-1", name: "Alice", gold: 3000, boughtItemIds: [] } },
+      {
+        "s-unlimited": {
+          title: "Sticker",
+          deductible: 1000,
+          stock: null,
+          itemTypes: ["Swags"],
+          boughtByIds: [],
+        },
+        "s-last": {
+          title: "Last Tote",
+          deductible: 2000,
+          stock: 1,
+          itemTypes: ["Swags"],
+          boughtByIds: [],
+        },
+      },
+    );
+
+    const first = await performShopPurchase(mock.notion, "s-unlimited", "u-1", "AliceFB");
+    expect(first.status).toBe("ok");
+    if (first.status === "ok") {
+      expect(first.previousGold).toBe(3000);
+      expect(first.deductedGold).toBe(1000);
+      expect(first.remainingGold).toBe(2000);
+      expect(first.item.stock).toBeNull();
+    }
+    expect(mock.state.wroteGoldDirectly).toBe(false);
+    expect(mock.state.profiles["prof-1"]?.gold).toBe(3000);
+    expect(mock.state.profiles["prof-1"]?.deductedGold).toBe(1000);
+    expect(mock.state.items["s-unlimited"]?.stock).toBeNull();
+
+    const second = await performShopPurchase(mock.notion, "s-last", "u-1", "AliceFB");
+    expect(second.status).toBe("ok");
+    if (second.status === "ok") {
+      expect(second.item.stock).toBe(0);
+      expect(second.item.itemTypes).toEqual(["Swags", "Out of Stock"]);
+    }
+    expect(mock.state.items["s-last"]?.stock).toBe(0);
+    expect(mock.state.items["s-last"]?.itemTypes).toEqual(["Swags", "Out of Stock"]);
+  });
+
+  test("rejects insufficient gold, out of stock, companion, invalid cost, missing profile, and duplicate profiles with zero writes", async () => {
+    const mock = createShopMockNotion(
+      {
+        "prof-poor": { userId: "u-poor", name: "Bob", gold: 500, boughtItemIds: [] },
+        "prof-dup-1": { userId: "u-dup", name: "Eve1", gold: 5000, boughtItemIds: [] },
+        "prof-dup-2": { userId: "u-dup", name: "Eve2", gold: 5000, boughtItemIds: [] },
+      },
+      {
+        "s-1000": { title: "Sticker", deductible: 1000, stock: 5, itemTypes: ["Swags"], boughtByIds: [] },
+        "s-zero": { title: "Zero", deductible: 100, stock: 0, itemTypes: ["Swags"], boughtByIds: [] },
+        "s-tag": { title: "Tagged", deductible: 100, stock: 5, itemTypes: ["Swags", "Out of Stock"], boughtByIds: [] },
+        "s-pet": { title: "Fundyboo", deductible: 100, stock: null, itemTypes: ["Companion"], boughtByIds: [] },
+        "s-bad": { title: "Broken", deductible: null, stock: null, itemTypes: ["Swags"], boughtByIds: [] },
+      },
+    );
+
+    expect((await performShopPurchase(mock.notion, "s-1000", "u-poor", "Bob")).status).toBe(
+      "insufficient_gold",
+    );
+    expect((await performShopPurchase(mock.notion, "s-zero", "u-poor", "Bob")).status).toBe(
+      "out_of_stock",
+    );
+    expect((await performShopPurchase(mock.notion, "s-tag", "u-poor", "Bob")).status).toBe(
+      "out_of_stock",
+    );
+    expect((await performShopPurchase(mock.notion, "s-pet", "u-poor", "Bob")).status).toBe(
+      "companion_unsupported",
+    );
+    expect((await performShopPurchase(mock.notion, "s-bad", "u-poor", "Bob")).status).toBe(
+      "invalid_cost",
+    );
+    expect((await performShopPurchase(mock.notion, "s-1000", "u-missing", "Ghost")).status).toBe(
+      "profile_not_found",
+    );
+    expect(await performShopPurchase(mock.notion, "s-1000", "u-dup", "Eve")).toEqual({
+      status: "duplicate_profiles",
+      count: 2,
+    });
+
+    expect(mock.state.profileWrites).toBe(0);
+    expect(mock.state.itemWrites).toBe(0);
+  });
+
+  test("prevents repeat purchases, last-item races, and Gold overspending", async () => {
+    const lastItemMock = createShopMockNotion(
+      {
+        "prof-a": { userId: "u-a", name: "Alice", gold: 5000, boughtItemIds: [] },
+        "prof-b": { userId: "u-b", name: "Bob", gold: 5000, boughtItemIds: [] },
+      },
+      {
+        "s-last": { title: "Last Sticker", deductible: 1000, stock: 1, itemTypes: ["Swags"], boughtByIds: [] },
+        "s-unlim": { title: "Unlimited", deductible: 500, stock: null, itemTypes: ["Swags"], boughtByIds: ["u-existing"] },
+      },
+    );
+
+    const [lastA, lastB] = await Promise.all([
+      performShopPurchase(lastItemMock.notion, "s-last", "u-a", "Alice"),
+      performShopPurchase(lastItemMock.notion, "s-last", "u-b", "Bob"),
+    ]);
+    expect([lastA.status, lastB.status].sort()).toEqual(["ok", "out_of_stock"]);
+    expect(lastItemMock.state.items["s-last"]?.stock).toBe(0);
+    expect(lastItemMock.state.items["s-last"]?.boughtByIds).toHaveLength(1);
+    expect(lastItemMock.state.items["s-last"]?.itemTypes).toContain("Out of Stock");
+
+    const [unlimA, unlimB] = await Promise.all([
+      performShopPurchase(lastItemMock.notion, "s-unlim", "u-a", "Alice"),
+      performShopPurchase(lastItemMock.notion, "s-unlim", "u-b", "Bob"),
+    ]);
+    expect(unlimA.status).toBe("ok");
+    expect(unlimB.status).toBe("ok");
+    expect(lastItemMock.state.items["s-unlim"]?.boughtByIds).toEqual(["u-existing", "u-a", "u-b"]);
+
+    const doubleClickMock = createShopMockNotion(
+      { "prof-a": { userId: "u-a", name: "Alice", gold: 5000, boughtItemIds: [] } },
+      {
+        "s-1": { title: "Item 1", deductible: 1000, stock: 5, itemTypes: ["Swags"], boughtByIds: [] },
+      },
+    );
+    const [dc1, dc2] = await Promise.all([
+      performShopPurchase(doubleClickMock.notion, "s-1", "u-a", "Alice"),
+      performShopPurchase(doubleClickMock.notion, "s-1", "u-a", "Alice"),
+    ]);
+    expect([dc1.status, dc2.status].sort()).toEqual(["already_bought", "ok"]);
+    expect(doubleClickMock.state.items["s-1"]?.stock).toBe(4);
+
+    const overspendMock = createShopMockNotion(
+      { "prof-a": { userId: "u-a", name: "Alice", gold: 1500, boughtItemIds: [] } },
+      {
+        "s-1": { title: "Item 1", deductible: 1000, stock: 5, itemTypes: ["Swags"], boughtByIds: [] },
+        "s-2": { title: "Item 2", deductible: 1000, stock: 5, itemTypes: ["Swags"], boughtByIds: [] },
+      },
+      { simulateGoldAutomation: true },
+    );
+    const [o1, o2] = await Promise.all([
+      performShopPurchase(overspendMock.notion, "s-1", "u-a", "Alice"),
+      performShopPurchase(overspendMock.notion, "s-2", "u-a", "Alice"),
+    ]);
+    expect([o1.status, o2.status].sort()).toEqual(["insufficient_gold", "ok"]);
+    expect(overspendMock.state.profiles["prof-a"]?.gold).toBe(500);
+    expect(overspendMock.state.profiles["prof-a"]?.boughtItemIds).toHaveLength(1);
+  });
+
+  test("rolls back profile cleanly on shop item update failure without poisoning later purchases", async () => {
+    const mock = createShopMockNotion(
+      {
+        "prof-a": { userId: "u-a", name: "Alice", gold: 3000, deductedGold: 0, boughtItemIds: [] },
+        "prof-b": { userId: "u-b", name: "Bob", gold: 3000, deductedGold: 0, boughtItemIds: [] },
+      },
+      {
+        "s-1": { title: "Sticker", deductible: 1000, stock: 2, itemTypes: ["Swags"], boughtByIds: [] },
+      },
+    );
+    mock.state.failNextItemUpdate = true;
+
+    const [first, second] = await Promise.allSettled([
+      performShopPurchase(mock.notion, "s-1", "u-a", "Alice"),
+      performShopPurchase(mock.notion, "s-1", "u-b", "Bob"),
+    ]);
+
+    expect(first.status).toBe("rejected");
+    expect(second.status).toBe("fulfilled");
+    expect(mock.state.profiles["prof-a"]?.boughtItemIds).toEqual([]);
+    expect(mock.state.profiles["prof-a"]?.deductedGold).toBe(0);
+    expect(mock.state.profiles["prof-b"]?.boughtItemIds).toEqual(["s-1"]);
+    expect(mock.state.profiles["prof-b"]?.deductedGold).toBe(1000);
+    expect(mock.state.items["s-1"]?.boughtByIds).toEqual(["u-b"]);
+    expect(mock.state.items["s-1"]?.stock).toBe(1);
   });
 });

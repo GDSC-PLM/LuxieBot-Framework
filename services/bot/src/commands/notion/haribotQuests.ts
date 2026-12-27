@@ -12,31 +12,38 @@ import {
   fetchActiveQuests,
   fetchAllBadges,
   fetchAllQuests,
+  fetchAllShopItems,
   fetchBadgeArtworkUrl,
   fetchLeaderboard,
   fetchProfileForNotionUser,
   fetchProfilesForNotionUser,
+  fetchShopItemArtworkUrl,
   fetchTodayCheckin,
   filterAndSortProfiles,
   filterBadges,
   filterExpiringQuests,
   filterQuests,
+  filterShopItems,
   findProfileForNotionUser,
   findQuest,
   getUniqueGuilds,
   hasUserCheckedIn,
   parseBadgeViewMode,
   parseLeaderboardSort,
+  parseShopViewMode,
   performBadgeClaim,
+  performShopPurchase,
   type HaribotBadge,
   type HaribotProfile,
   type HaribotQuest,
+  type HaribotShopItem,
 } from "@/services/haribot/HaribotService";
 import {
   BADGES_PAGE_SIZE,
   HARIBOT_CUSTOM_IDS,
   LEADERBOARD_PAGE_SIZE,
   PAGE_SIZE,
+  SHOP_PAGE_SIZE,
   buildBadgeCatalogContainer,
   buildBadgeClaimResultContainer,
   buildBadgeDetailContainer,
@@ -51,7 +58,11 @@ import {
   buildRemindersContainer,
   buildRemindersPermissionErrorContainer,
   buildRemindersSummaryContainer,
+  buildShopCatalogContainer,
+  buildShopDetailContainer,
+  buildShopPurchaseResultContainer,
   resolveBadgeClaimEligibility,
+  resolveShopPurchaseEligibility,
 } from "@/services/haribot/views";
 import {
   attachInteractiveView,
@@ -67,7 +78,14 @@ import {
 import { manilaDate, truncate } from "@/utils/format";
 
 type AutocompleteChoice = { name: string; value: string };
-type QuestSubcommand = "board" | "details" | "reminders" | "leaderboard" | "checkin" | "badges";
+type QuestSubcommand =
+  | "board"
+  | "details"
+  | "reminders"
+  | "leaderboard"
+  | "checkin"
+  | "badges"
+  | "shop";
 
 interface SubcommandSpec {
   ephemeral?: boolean;
@@ -529,6 +547,209 @@ async function handleBadgesSubcommand(
   });
 }
 
+async function handleShopSubcommand(
+  interaction: ChatInputCommandInteraction,
+  notion: NotionClient,
+) {
+  let [allItems, linkedAccount] = await Promise.all([
+    fetchAllShopItems(notion),
+    getLinkedNotionAccount(interaction.user.id).catch((error) => {
+      console.warn("Failed to look up linked Notion account for /quests shop:", error);
+      return null;
+    }),
+  ]);
+
+  let hasDuplicateProfiles = false;
+  let linkedProfile: HaribotProfile | null = null;
+  if (linkedAccount) {
+    const matchingProfiles = await fetchProfilesForNotionUser(notion, linkedAccount.notion_user_id);
+    hasDuplicateProfiles = matchingProfiles.length > 1;
+    linkedProfile = matchingProfiles.length === 1 ? matchingProfiles[0]! : null;
+  }
+
+  const canToggleView = Boolean(linkedAccount) && !hasDuplicateProfiles;
+  const linkedDisplayName = linkedAccount
+    ? linkedProfile?.name || linkedAccount.notion_name || interaction.user.displayName
+    : null;
+
+  let mode = parseShopViewMode(interaction.options.getString("view"), canToggleView);
+  const getFilteredItems = () =>
+    filterShopItems(allItems, {
+      mode,
+      notionUserId: linkedAccount?.notion_user_id ?? null,
+      profile: linkedProfile,
+    });
+
+  let filtered = getFilteredItems();
+  let currentPage = 0;
+  let selectedItem: HaribotShopItem | null = null;
+  let selectedArtworkUrl: string | null = null;
+  let isBusy = false;
+
+  const clampPage = () => {
+    const maxPage = Math.max(0, getTotalPages(filtered.length, SHOP_PAGE_SIZE) - 1);
+    currentPage = Math.min(currentPage, maxPage);
+  };
+
+  const render = (disabled: boolean) => {
+    if (selectedItem) {
+      const eligibility = resolveShopPurchaseEligibility(selectedItem, {
+        hasLinkedAccount: Boolean(linkedAccount),
+        profile: linkedProfile,
+        notionUserId: linkedAccount?.notion_user_id ?? null,
+        hasDuplicateProfiles,
+      });
+      return buildShopDetailContainer(
+        selectedItem,
+        {
+          artworkUrl: selectedArtworkUrl,
+          eligibility,
+          currentGold: linkedProfile?.gold ?? null,
+          includeBackButton: true,
+        },
+        disabled,
+      );
+    }
+
+    return buildShopCatalogContainer(
+      filtered,
+      currentPage,
+      {
+        mode,
+        linkedDisplayName,
+        notionUserId: linkedAccount?.notion_user_id ?? null,
+        profile: linkedProfile,
+        hasDuplicateProfiles,
+        canToggleView,
+      },
+      disabled,
+    );
+  };
+
+  return attachInteractiveView(interaction, {
+    render,
+    interactive: true,
+    ownerOnlyMessage: "Only the user who ran `/quests shop` can interact with this menu.",
+    onAction: async (i) => {
+      if (i.isStringSelectMenu() && i.customId === HARIBOT_CUSTOM_IDS.shopSelect) {
+        const item = filtered.find((entry) => entry.id === i.values[0]);
+        if (!item) {
+          await i.deferUpdate();
+          return false;
+        }
+        await i.deferUpdate();
+        selectedArtworkUrl = await fetchShopItemArtworkUrl(notion, item);
+        selectedItem = item;
+        await i.editReply(v2Update(render(false)));
+        return false;
+      }
+
+      if (!i.isButton()) return false;
+
+      if (i.customId === HARIBOT_CUSTOM_IDS.shopBack) {
+        selectedItem = null;
+        selectedArtworkUrl = null;
+        return true;
+      }
+
+      if (i.customId === HARIBOT_CUSTOM_IDS.shopToggleView && canToggleView) {
+        mode = mode === "bought" ? "available" : "bought";
+        filtered = getFilteredItems();
+        currentPage = 0;
+        selectedItem = null;
+        selectedArtworkUrl = null;
+        return true;
+      }
+
+      if (i.customId === HARIBOT_CUSTOM_IDS.shopBuy) {
+        if (!selectedItem || !linkedAccount || isBusy) {
+          await i.deferUpdate();
+          return false;
+        }
+
+        isBusy = true;
+        await i.deferUpdate();
+        try {
+          const result = await performShopPurchase(
+            notion,
+            selectedItem.id,
+            linkedAccount.notion_user_id,
+            interaction.user.displayName,
+          );
+
+          if (result.status === "ok") {
+            allItems = allItems.map((entry) => (entry.id === result.item.id ? result.item : entry));
+            if (linkedProfile) {
+              linkedProfile = {
+                ...linkedProfile,
+                gold: result.remainingGold,
+                boughtItemIds: Array.from(
+                  new Set([...linkedProfile.boughtItemIds, result.item.id]),
+                ),
+              };
+            }
+            selectedItem = result.item;
+            filtered = getFilteredItems();
+            clampPage();
+
+            await i.editReply(v2Update(render(false)));
+            await i.followUp(
+              v2Payload(
+                buildShopPurchaseResultContainer(result, {
+                  discordUserId: i.user.id,
+                  artworkUrl: selectedArtworkUrl,
+                }),
+              ),
+            );
+          } else {
+            if (result.status === "already_bought" || result.status === "out_of_stock") {
+              allItems = allItems.map((entry) =>
+                entry.id === result.item.id ? result.item : entry,
+              );
+              selectedItem = result.item;
+            } else if (result.status === "insufficient_gold" && linkedProfile) {
+              linkedProfile = { ...linkedProfile, gold: result.currentGold };
+            } else if (result.status === "duplicate_profiles") {
+              hasDuplicateProfiles = true;
+              linkedProfile = null;
+            }
+            filtered = getFilteredItems();
+            clampPage();
+
+            await i.editReply(v2Update(render(false)));
+            await i.followUp({
+              ...v2Payload(buildShopPurchaseResultContainer(result)),
+              flags: MessageFlags.IsComponentsV2 | MessageFlags.Ephemeral,
+            });
+          }
+        } catch (error) {
+          console.error("Failed to process /quests shop purchase:", error);
+          await i
+            .followUp({
+              ...v2Payload(buildNotionErrorContainer(error, "## Shop Purchase Failed")),
+              flags: MessageFlags.IsComponentsV2 | MessageFlags.Ephemeral,
+            })
+            .catch(() => {});
+        } finally {
+          isBusy = false;
+        }
+        return false;
+      }
+
+      const nextPage = resolvePaginationPage(
+        i.customId,
+        HARIBOT_CUSTOM_IDS.shopPagination,
+        currentPage,
+        getTotalPages(filtered.length, SHOP_PAGE_SIZE),
+      );
+      if (nextPage === null) return false;
+
+      currentPage = nextPage;
+      return true;
+    },
+  });
+}
+
 const SUBCOMMANDS: Record<QuestSubcommand, SubcommandSpec> = {
   board: {
     execute: handleBoardSubcommand,
@@ -565,11 +786,14 @@ const SUBCOMMANDS: Record<QuestSubcommand, SubcommandSpec> = {
   badges: {
     execute: handleBadgesSubcommand,
   },
+  shop: {
+    execute: handleShopSubcommand,
+  },
 };
 
 const command: ChatCommand = {
   tag: "notion",
-  usage: "/quests [board|details|reminders|leaderboard|checkin|badges]",
+  usage: "/quests [board|details|reminders|leaderboard|checkin|badges|shop]",
   data: new SlashCommandBuilder()
     .setName("quests")
     .setDescription(
@@ -677,6 +901,22 @@ const command: ChatCommand = {
             .addChoices(
               { name: "Available", value: "available" },
               { name: "Claimed", value: "claimed" },
+              { name: "All", value: "all" },
+            ),
+        ),
+    )
+    .addSubcommand((sub) =>
+      sub
+        .setName("shop")
+        .setDescription("Browse the Fundyboo Shop and buy merchandise with Gold")
+        .addStringOption((opt) =>
+          opt
+            .setName("view")
+            .setDescription("Filter shop items by purchase status")
+            .setRequired(false)
+            .addChoices(
+              { name: "Available", value: "available" },
+              { name: "Bought", value: "bought" },
               { name: "All", value: "all" },
             ),
         ),

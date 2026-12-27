@@ -26,8 +26,11 @@ import {
   HARIBOT_BADGES_URL,
   HARIBOT_PROFILES_URL,
   HARIBOT_QUESTS_URL,
+  HARIBOT_SHOP_URL,
   isBadgeClaimedByUser,
   isQuestExpired,
+  isShopItemBoughtByUser,
+  isShopItemOutOfStock,
   type BadgeClaimResult,
   type BadgeViewMode,
   type DailyCheckinEntry,
@@ -35,12 +38,16 @@ import {
   type HaribotBadge,
   type HaribotProfile,
   type HaribotQuest,
+  type HaribotShopItem,
   type LeaderboardSort,
+  type ShopPurchaseResult,
+  type ShopViewMode,
 } from "./HaribotService";
 
 export const PAGE_SIZE = 5;
 export const LEADERBOARD_PAGE_SIZE = 10;
 export const BADGES_PAGE_SIZE = 5;
+export const SHOP_PAGE_SIZE = 5;
 
 export const HARIBOT_CUSTOM_IDS = {
   boardPagination: "quests",
@@ -56,6 +63,11 @@ export const HARIBOT_CUSTOM_IDS = {
   badgesBack: "badges_back",
   badgesToggleView: "badges_toggle_view",
   badgesClaim: "badges_claim",
+  shopPagination: "shop",
+  shopSelect: "shop_select",
+  shopBack: "shop_back",
+  shopToggleView: "shop_toggle_view",
+  shopBuy: "shop_buy",
 } as const;
 
 const DIFFICULTY_EMOJI: Record<string, string> = {
@@ -119,7 +131,7 @@ function formatPlacement(position: number): string {
   if (position === 1) return "🥇";
   if (position === 2) return "🥈";
   if (position === 3) return "🥉";
-  return `**${position}.**`;
+  return `${position}`;
 }
 
 export function buildQuestDetailContainer(
@@ -370,7 +382,7 @@ export function buildRemindersContainer(
   });
 
   return buildInfoContainer(
-    `## ⏰ HARIQUESTS — Expiring Soon (Next ${withinDays} Day${withinDays === 1 ? "" : "s"})`,
+    `## Hariquests: Expiring Soon (Next ${withinDays} Day${withinDays === 1 ? "" : "s"})`,
     lines.join("\n\n"),
     REMINDER_COLOR,
   );
@@ -433,7 +445,7 @@ export function buildCheckinResultContainer(result: DailyCheckinResult): Contain
   if (result.status === "already_checked_in") {
     return buildInfoContainer(
       "## Already Checked In",
-      `**${result.profileName}** has already checked in today! Check back in again tomorrow (UTC+8)..`,
+      `**${result.profileName}** has already checked in today! Check back in again tomorrow (UTC+8).`,
       REMINDER_COLOR,
     );
   }
@@ -442,8 +454,8 @@ export function buildCheckinResultContainer(result: DailyCheckinResult): Contain
     "## Daily Check-in Complete!",
     [
       `Welcome back, **${result.profileName}**!`,
-      `🔋 **XP Awarded:** +${DAILY_CHECKIN_XP} XP`,
-      `⭐ **Overall XP:** \`${result.previousXp}\` → \`${result.newXp}\``,
+      "",
+      `🔋 **Overall XP:** ${result.previousXp} → ${result.newXp}`,
       `👥 **Checked in today:** ${result.totalCheckedIn}`,
     ].join("\n"),
     SUCCESS_COLOR,
@@ -463,7 +475,7 @@ function formatBadgeCost(badge: Pick<HaribotBadge, "amountText" | "deductible">)
   if (badge.deductible !== null) {
     return `🔮 ${badge.deductible.toLocaleString()} Mana`;
   }
-  return badge.amountText || "See Notion";
+  return badge.amountText;
 }
 
 function isValidHttpUrl(url: string | null | undefined): url is string {
@@ -619,7 +631,7 @@ export function buildBadgeDetailContainer(
       break;
     }
     case "claimed":
-      metaLines.push("You have already claimed this badge.");
+      metaLines.push("🏅 You have already claimed this badge.");
       break;
     case "insufficient_mana": {
       const currentMana = options.currentMana ?? 0;
@@ -772,6 +784,377 @@ export function buildBadgeClaimResultContainer(
               `${claimant} claimed **[${result.badge.title}](${result.badge.url})**!`,
               `🧾 ${result.deductedMana.toLocaleString()} Mana spent`,
               `🔮 You now have ${result.previousMana.toLocaleString()} → ${result.remainingMana.toLocaleString()} Mana`,
+            ].join("\n"),
+          ),
+        );
+
+      return container;
+    }
+  }
+}
+
+export type ShopPurchaseEligibility =
+  | "eligible"
+  | "bought"
+  | "out_of_stock"
+  | "insufficient_gold"
+  | "unlinked"
+  | "profile_not_found"
+  | "duplicate_profiles"
+  | "invalid_cost";
+
+function formatShopCost(item: Pick<HaribotShopItem, "amountText" | "deductible">): string {
+  if (item.deductible !== null) {
+    return `🪙 ${item.deductible.toLocaleString()} Gold`;
+  }
+  return item.amountText;
+}
+
+function formatShopTags(item: Pick<HaribotShopItem, "itemTypes">): string {
+  return item.itemTypes.filter((t) => t.trim().toLowerCase() !== "out of stock").join(", ");
+}
+
+export function resolveShopPurchaseEligibility(
+  item: HaribotShopItem,
+  options: {
+    hasLinkedAccount: boolean;
+    profile?: HaribotProfile | null;
+    notionUserId?: string | null;
+    hasDuplicateProfiles?: boolean;
+  },
+): ShopPurchaseEligibility {
+  if (!options.hasLinkedAccount) return "unlinked";
+  if (options.hasDuplicateProfiles) return "duplicate_profiles";
+  if (!options.profile) return "profile_not_found";
+  if (isShopItemBoughtByUser(item, options.notionUserId, options.profile)) return "bought";
+  if (isShopItemOutOfStock(item)) return "out_of_stock";
+  if (item.deductible === null || item.deductible < 0) return "invalid_cost";
+  if (options.profile.gold < item.deductible) return "insufficient_gold";
+  return "eligible";
+}
+
+function buildShopToggleRow(mode: ShopViewMode, disabled = false): ActionRowBuilder<ButtonBuilder> {
+  return new ActionRowBuilder<ButtonBuilder>().addComponents(
+    new ButtonBuilder()
+      .setCustomId(HARIBOT_CUSTOM_IDS.shopToggleView)
+      .setLabel(mode === "bought" ? "Show Available" : "Show Bought")
+      .setStyle(ButtonStyle.Secondary)
+      .setDisabled(disabled),
+  );
+}
+
+export function buildShopCatalogContainer(
+  items: HaribotShopItem[],
+  page: number,
+  options: {
+    mode: ShopViewMode;
+    linkedDisplayName?: string | null;
+    notionUserId?: string | null;
+    profile?: HaribotProfile | null;
+    hasDuplicateProfiles?: boolean;
+    canToggleView?: boolean;
+  },
+  disabled = false,
+): ContainerBuilder {
+  const totalPages = getTotalPages(items.length, SHOP_PAGE_SIZE);
+  const safePage = Math.min(Math.max(0, page), totalPages - 1);
+  const slice = items.slice(safePage * SHOP_PAGE_SIZE, (safePage + 1) * SHOP_PAGE_SIZE);
+
+  const metaParts: string[] = [];
+  if (options.linkedDisplayName) {
+    metaParts.push(`${options.linkedDisplayName}`);
+  }
+  if (options.profile) {
+    metaParts.push(`you have 🪙 **${options.profile.gold.toLocaleString()} Gold**`);
+  } else if (options.hasDuplicateProfiles) {
+    metaParts.push("Duplicate profiles found — contact a guildmaster");
+  }
+  const subtitle = metaParts.length ? `\n*${metaParts.join(", ")}*` : "";
+  const header = `[**Fundyboo Shop**](${HARIBOT_SHOP_URL})${subtitle}`;
+
+  const toggleRow = options.canToggleView ? buildShopToggleRow(options.mode, disabled) : null;
+
+  if (slice.length === 0) {
+    const emptyMessage =
+      options.mode === "available"
+        ? "No items are available to buy right now."
+        : options.mode === "bought"
+          ? "You haven't bought any shop items yet."
+          : "No shop items are available right now.";
+    const emptyContainer = buildInfoContainer(header, emptyMessage);
+    if (toggleRow) {
+      emptyContainer.addActionRowComponents(toggleRow);
+    }
+    return emptyContainer;
+  }
+
+  const listBody = slice
+    .map((item) => {
+      const outOfStock = isShopItemOutOfStock(item);
+      let statusEmoji = "";
+      if (options.profile && !options.hasDuplicateProfiles) {
+        if (isShopItemBoughtByUser(item, options.notionUserId, options.profile)) {
+          statusEmoji = "🛍️ ";
+        } else if (outOfStock) {
+          statusEmoji = "🚫 ";
+        } else if (item.deductible !== null && item.deductible >= 0) {
+          statusEmoji = item.deductible <= options.profile.gold ? "🔓 " : "🔒 ";
+        }
+      } else if (outOfStock) {
+        statusEmoji = "🚫 ";
+      }
+
+      const stockSuffix = outOfStock
+        ? "\n🚫 Out of Stock"
+        : item.stock !== null
+          ? `\n📦 ${item.stock.toLocaleString()} left`
+          : "";
+      const boughtCount = item.boughtByIds.length;
+      return [
+        `${statusEmoji}**[${item.title}](${item.url})**`,
+        `-# **${formatShopCost(item)}**${stockSuffix}`,
+        `-# 👥 ${boughtCount} bought`,
+      ].join("\n");
+    })
+    .join("\n\n");
+
+  const container = buildInfoContainer(header, truncate(listBody, 3500));
+
+  const selectMenu = new StringSelectMenuBuilder()
+    .setCustomId(HARIBOT_CUSTOM_IDS.shopSelect)
+    .setPlaceholder("Inspect an item")
+    .setDisabled(disabled)
+    .addOptions(
+      slice.map((item) =>
+        new StringSelectMenuOptionBuilder().setLabel(truncate(item.title, 100)).setValue(item.id),
+      ),
+    );
+
+  container.addActionRowComponents(
+    new ActionRowBuilder<StringSelectMenuBuilder>().addComponents(selectMenu),
+  );
+
+  if (totalPages > 1) {
+    container.addActionRowComponents(
+      buildPaginationRow(HARIBOT_CUSTOM_IDS.shopPagination, safePage, totalPages, disabled),
+    );
+  }
+
+  if (toggleRow) {
+    container.addActionRowComponents(toggleRow);
+  }
+
+  return container;
+}
+
+export function buildShopDetailContainer(
+  item: HaribotShopItem,
+  options: {
+    artworkUrl?: string | null;
+    eligibility: ShopPurchaseEligibility;
+    currentGold?: number | null;
+    includeBackButton?: boolean;
+  },
+  disabled = false,
+): ContainerBuilder {
+  const tags = formatShopTags(item);
+  const outOfStock = isShopItemOutOfStock(item);
+  const metaLines: string[] = [`${formatShopCost(item)}`];
+  if (tags) metaLines.push(`🏷️ ${tags}`);
+  metaLines.push(
+    outOfStock
+      ? "📦 Out of stock"
+      : item.stock !== null
+        ? `📦 ${item.stock.toLocaleString()} in stock`
+        : "📦 Unlimited stock",
+  );
+  metaLines.push(`👥 ${item.boughtByIds.length} bought`);
+
+  switch (options.eligibility) {
+    case "eligible": {
+      const currentGold = options.currentGold ?? 0;
+      const afterGold = item.deductible !== null ? currentGold - item.deductible : currentGold;
+      metaLines.push(
+        `🔓 Ready to buy (Your Gold: ${currentGold.toLocaleString()} → ${afterGold.toLocaleString()})`,
+      );
+      break;
+    }
+    case "bought":
+      metaLines.push("🛍️ You have already bought this item.");
+      break;
+    case "out_of_stock":
+      metaLines.push("🚫 This item is currently out of stock.");
+      break;
+    case "insufficient_gold": {
+      const currentGold = options.currentGold ?? 0;
+      const required = item.deductible ?? 0;
+      const shortfall = Math.max(0, required - currentGold);
+      metaLines.push(
+        `🔒 Insufficient Gold (have ${currentGold.toLocaleString()}, need ${shortfall.toLocaleString()} more).`,
+      );
+      break;
+    }
+    case "unlinked":
+      metaLines.push("ℹ️ `/login` to link your Notion account and buy items.");
+      break;
+    case "profile_not_found":
+      metaLines.push(
+        `⚠️ No matching row found in [Haribot Quests Profiles](${HARIBOT_PROFILES_URL}).`,
+      );
+      break;
+    case "duplicate_profiles":
+      metaLines.push(
+        "⚠️ Duplicate profiles found for your Notion account. Contact a guildmaster before buying.",
+      );
+      break;
+    case "invalid_cost":
+      metaLines.push("⚠️ This item has an invalid Gold cost in Notion.");
+      break;
+  }
+
+  const buttons: ButtonBuilder[] = [];
+  if (options.includeBackButton) {
+    buttons.push(
+      new ButtonBuilder()
+        .setCustomId(HARIBOT_CUSTOM_IDS.shopBack)
+        .setLabel("◀")
+        .setStyle(ButtonStyle.Secondary)
+        .setDisabled(disabled),
+    );
+  }
+
+  if (options.eligibility === "eligible") {
+    buttons.push(
+      new ButtonBuilder()
+        .setCustomId(HARIBOT_CUSTOM_IDS.shopBuy)
+        .setLabel("Buy Item")
+        .setStyle(ButtonStyle.Success)
+        .setDisabled(disabled),
+    );
+  } else if (options.eligibility === "bought") {
+    buttons.push(
+      new ButtonBuilder()
+        .setCustomId(HARIBOT_CUSTOM_IDS.shopBuy)
+        .setLabel("Bought")
+        .setStyle(ButtonStyle.Secondary)
+        .setDisabled(true),
+    );
+  } else if (options.eligibility === "out_of_stock") {
+    buttons.push(
+      new ButtonBuilder()
+        .setCustomId(HARIBOT_CUSTOM_IDS.shopBuy)
+        .setLabel("Out of Stock")
+        .setStyle(ButtonStyle.Secondary)
+        .setDisabled(true),
+    );
+  } else if (options.eligibility === "insufficient_gold") {
+    buttons.push(
+      new ButtonBuilder()
+        .setCustomId(HARIBOT_CUSTOM_IDS.shopBuy)
+        .setLabel("Insufficient Gold")
+        .setStyle(ButtonStyle.Secondary)
+        .setDisabled(true),
+    );
+  }
+
+  buttons.push(new ButtonBuilder().setLabel("Notion").setStyle(ButtonStyle.Link).setURL(item.url));
+
+  const container = new ContainerBuilder()
+    .setAccentColor(options.eligibility === "bought" ? SUCCESS_COLOR : ACCENT_COLOR)
+    .addTextDisplayComponents(new TextDisplayBuilder().setContent(`## ${item.title}`));
+
+  if (isValidHttpUrl(options.artworkUrl)) {
+    container.addMediaGalleryComponents(
+      new MediaGalleryBuilder().addItems(
+        new MediaGalleryItemBuilder()
+          .setURL(options.artworkUrl)
+          .setDescription(truncate(item.title, 100)),
+      ),
+    );
+  }
+
+  container
+    .addSeparatorComponents(new SeparatorBuilder().setDivider(true))
+    .addTextDisplayComponents(new TextDisplayBuilder().setContent(metaLines.join("\n")))
+    .addActionRowComponents(new ActionRowBuilder<ButtonBuilder>().addComponents(...buttons));
+
+  return container;
+}
+
+export function buildShopPurchaseResultContainer(
+  result: ShopPurchaseResult,
+  options?: { discordUserId?: string; artworkUrl?: string | null },
+): ContainerBuilder {
+  switch (result.status) {
+    case "profile_not_found":
+      return buildErrorContainer(
+        "## Haribot Profile Not Found",
+        `Your linked Notion account doesn't have a matching row in [Haribot Quests Profiles](${HARIBOT_PROFILES_URL}).`,
+      );
+    case "duplicate_profiles":
+      return buildErrorContainer(
+        "## Duplicate Haribot Profiles Found",
+        `Found **${result.count}** profiles linked to your Notion account. Please contact a guildmaster to resolve duplicate profiles before buying items.`,
+      );
+    case "already_bought":
+      return buildInfoContainer(
+        "## Already Bought",
+        `**${result.profileName}** has already bought **[${result.item.title}](${result.item.url})**.`,
+        REMINDER_COLOR,
+      );
+    case "out_of_stock":
+      return buildErrorContainer(
+        "## Out of Stock",
+        `**[${result.item.title}](${result.item.url})** is currently out of stock.`,
+      );
+    case "insufficient_gold": {
+      const shortfall = Math.max(0, result.requiredGold - result.currentGold);
+      return buildErrorContainer(
+        "## Insufficient Gold",
+        [
+          `**${result.profileName}** does not have enough Gold to buy **[${result.item.title}](${result.item.url})**.`,
+          `🪙 **Required:** \`${result.requiredGold.toLocaleString()}\` Gold`,
+          `🪙 **Current:** \`${result.currentGold.toLocaleString()}\` Gold (need \`${shortfall.toLocaleString()}\` more)`,
+        ].join("\n"),
+      );
+    }
+    case "invalid_cost":
+      return buildErrorContainer(
+        "## Item Unavailable",
+        `**[${result.item.title}](${result.item.url})** has an invalid Gold cost configured in Notion. Please contact a guildmaster.`,
+      );
+    case "companion_unsupported":
+      return buildInfoContainer(
+        "## Companion Purchases Coming Soon",
+        `**[${result.item.title}](${result.item.url})** is a companion and can't be purchased from Discord yet. Please purchase it in Notion for now.`,
+        REMINDER_COLOR,
+      );
+    case "ok": {
+      const buyer = options?.discordUserId
+        ? `<@${options.discordUserId}> (**${result.profileName}**)`
+        : `**${result.profileName}**`;
+      const container = new ContainerBuilder()
+        .setAccentColor(SUCCESS_COLOR)
+        .addTextDisplayComponents(new TextDisplayBuilder().setContent("## 🛍️ Item Purchased!"));
+
+      if (isValidHttpUrl(options?.artworkUrl)) {
+        container.addMediaGalleryComponents(
+          new MediaGalleryBuilder().addItems(
+            new MediaGalleryItemBuilder()
+              .setURL(options.artworkUrl)
+              .setDescription(truncate(result.item.title, 100)),
+          ),
+        );
+      }
+
+      container
+        .addSeparatorComponents(new SeparatorBuilder().setDivider(true))
+        .addTextDisplayComponents(
+          new TextDisplayBuilder().setContent(
+            [
+              `${buyer} bought **[${result.item.title}](${result.item.url})**!`,
+              `🧾 ${result.deductedGold.toLocaleString()} Gold spent`,
+              `🪙 You now have ${result.previousGold.toLocaleString()} → ${result.remainingGold.toLocaleString()} Gold`,
             ].join("\n"),
           ),
         );
