@@ -925,11 +925,12 @@ describe("Haribot Badges helpers and fetching", () => {
 });
 
 describe("Haribot Badges views", () => {
-  test("buildBadgeCatalogContainer renders toggle, status tags, and empty states", () => {
-    const profile = makeProfile({ mana: 150, notionUserIds: ["u-1"], badgeIds: [] });
+  test("buildBadgeCatalogContainer renders toggle, status emojis, and empty states", () => {
+    const profile = makeProfile({ mana: 150, notionUserIds: ["u-1"], badgeIds: ["b-claimed"] });
     const badges = [
       makeBadge({ id: "b-100", title: "Getting Started", deductible: 100 }),
       makeBadge({ id: "b-300", title: "Onboarded", deductible: 300 }),
+      makeBadge({ id: "b-claimed", title: "Claimed Badge", deductible: 50 }),
     ];
 
     const available = JSON.stringify(
@@ -943,8 +944,11 @@ describe("Haribot Badges views", () => {
     );
     expect(available).toContain("Available Badges");
     expect(available).toContain("150 Mana");
-    expect(available).toContain("Ready to claim");
-    expect(available).toContain("Need 150 more Mana");
+    expect(available).toContain("🔓 **[Getting Started](");
+    expect(available).toContain("🔒 **[Onboarded](");
+    expect(available).toContain("✅ **[Claimed Badge](");
+    expect(available).not.toContain("Ready to claim");
+    expect(available).not.toContain("Need 150 more Mana");
     expect(available).toContain(HARIBOT_CUSTOM_IDS.badgesSelect);
     expect(available).toContain(HARIBOT_CUSTOM_IDS.badgesToggleView);
     expect(available).toContain("Show Claimed");

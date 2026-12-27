@@ -331,13 +331,11 @@ export function buildCheckinContainer(
   entry: DailyCheckinEntry,
   disabled = false,
 ): ContainerBuilder {
-  const label = entry.checkedInCount === 1 ? "1 player" : `${entry.checkedInCount} players`;
-
   const container = buildInfoContainer(
     `## Daily Check-in (${entry.date})`,
     [
-      `🔋 **Reward:** **+${DAILY_CHECKIN_XP} XP**`,
-      `👥 **Checked in today:** ${label}`,
+      `🔋 +${DAILY_CHECKIN_XP} XP!`,
+      `👥 ${entry.checkedInCount} checked in today`,
       "",
       `Claim your daily check-in below using your linked Notion account, or open [Daily Check-in in Notion](${entry.url}).`,
     ].join("\n"),
@@ -461,12 +459,6 @@ export type BadgeClaimEligibility =
   | "duplicate_profiles"
   | "invalid_cost";
 
-const BADGE_VIEW_LABELS: Record<BadgeViewMode, string> = {
-  available: "Available Badges",
-  claimed: "Claimed Badges",
-  all: "All Badges",
-};
-
 function formatBadgeCost(badge: Pick<HaribotBadge, "amountText" | "deductible">): string {
   if (badge.deductible !== null) {
     return `🔮 ${badge.deductible.toLocaleString()} Mana`;
@@ -526,7 +518,7 @@ export function buildBadgeCatalogContainer(
   const safePage = Math.min(Math.max(0, page), totalPages - 1);
   const slice = badges.slice(safePage * BADGES_PAGE_SIZE, (safePage + 1) * BADGES_PAGE_SIZE);
 
-  const metaParts: string[] = [`**${BADGE_VIEW_LABELS[options.mode]}**`];
+  const metaParts: string[] = [];
   if (options.linkedDisplayName) {
     metaParts.push(`**${options.linkedDisplayName}**`);
   }
@@ -534,10 +526,8 @@ export function buildBadgeCatalogContainer(
     metaParts.push(`🔮 **${options.profile.mana.toLocaleString()} Mana**`);
   } else if (options.hasDuplicateProfiles) {
     metaParts.push("Duplicate profiles found — contact a guildmaster");
-  } else if (!options.linkedDisplayName) {
-    metaParts.push("Link Notion with `/login` to claim badges");
   }
-  const header = `[**Haribot Badges**](${HARIBOT_BADGES_URL})\n*${metaParts.join(" | ")}*`;
+  const header = `[**Haribot Badges**](${HARIBOT_BADGES_URL})`;
 
   const toggleRow = options.canToggleView ? buildBadgeToggleRow(options.mode, disabled) : null;
 
@@ -557,23 +547,19 @@ export function buildBadgeCatalogContainer(
 
   const listBody = slice
     .map((badge) => {
-      let statusTag = "";
+      let statusEmoji = "";
       if (options.profile && !options.hasDuplicateProfiles) {
         if (isBadgeClaimedByUser(badge, options.notionUserId, options.profile)) {
-          statusTag = " — ✅ Claimed";
+          statusEmoji = "✅ ";
         } else if (badge.deductible !== null && badge.deductible >= 0) {
-          const shortfall = badge.deductible - options.profile.mana;
-          statusTag =
-            shortfall <= 0
-              ? " — 🔓 Ready to claim"
-              : ` — 🔒 Need ${shortfall.toLocaleString()} more Mana`;
+          statusEmoji = badge.deductible <= options.profile.mana ? "🔓 " : "🔒 ";
         }
       }
 
       const claimedCount = badge.claimedByIds.length;
       return [
-        `**[${badge.title}](${badge.url})**${statusTag}`,
-        `-# ${formatBadgeCost(badge)}`,
+        `${statusEmoji}**[${badge.title}](${badge.url})**`,
+        `-# **${formatBadgeCost(badge)}**`,
         `-# 👥 ${claimedCount} claimed`,
       ].join("\n");
     })
@@ -619,48 +605,45 @@ export function buildBadgeDetailContainer(
   disabled = false,
 ): ContainerBuilder {
   const claimedCount = badge.claimedByIds.length;
-  const metaLines: string[] = [`🔮 **Cost:** ${formatBadgeCost(badge)}`];
-  if (badge.requirements.length > 0) {
-    metaLines.push(`📋 **Requirements:** ${badge.requirements.join(", ")}`);
-  }
-  metaLines.push(`👥 **Claimed by:** ${claimedCount} player${claimedCount === 1 ? "" : "s"}`);
+  const metaLines: string[] = [`${formatBadgeCost(badge)}`];
+  metaLines.push(`👥 ${claimedCount} claimed`);
 
   switch (options.eligibility) {
     case "eligible": {
       const currentMana = options.currentMana ?? 0;
       const afterMana = badge.deductible !== null ? currentMana - badge.deductible : currentMana;
       metaLines.push(
-        `🔓 **Status:** Ready to claim (Your Mana: \`${currentMana.toLocaleString()}\` → \`${afterMana.toLocaleString()}\`)`,
+        `🔓 Ready to claim (Your Mana: ${currentMana.toLocaleString()} → ${afterMana.toLocaleString()})`,
       );
       break;
     }
     case "claimed":
-      metaLines.push("✅ **Status:** You have already claimed this badge.");
+      metaLines.push("You have already claimed this badge.");
       break;
     case "insufficient_mana": {
       const currentMana = options.currentMana ?? 0;
       const required = badge.deductible ?? 0;
       const shortfall = Math.max(0, required - currentMana);
       metaLines.push(
-        `🔒 **Status:** Insufficient Mana (have \`${currentMana.toLocaleString()}\`, need \`${shortfall.toLocaleString()}\` more).`,
+        `🔒 Insufficient Mana (have ${currentMana.toLocaleString()}, need ${shortfall.toLocaleString()} more).`,
       );
       break;
     }
     case "unlinked":
-      metaLines.push("ℹ️ **Status:** Run `/login` to link your Notion account and claim badges.");
+      metaLines.push("ℹ️ `/login` to link your Notion account and claim badges.");
       break;
     case "profile_not_found":
       metaLines.push(
-        `⚠️ **Status:** No matching row found in [Haribot Quests Profiles](${HARIBOT_PROFILES_URL}).`,
+        `⚠️ No matching row found in [Haribot Quests Profiles](${HARIBOT_PROFILES_URL}).`,
       );
       break;
     case "duplicate_profiles":
       metaLines.push(
-        "⚠️ **Status:** Duplicate profiles found for your Notion account. Contact a guildmaster before claiming.",
+        "⚠️ Duplicate profiles found for your Notion account. Contact a guildmaster before claiming.",
       );
       break;
     case "invalid_cost":
-      metaLines.push("⚠️ **Status:** This badge has an invalid Mana cost in Notion.");
+      metaLines.push("⚠️ This badge has an invalid Mana cost in Notion.");
       break;
   }
 
