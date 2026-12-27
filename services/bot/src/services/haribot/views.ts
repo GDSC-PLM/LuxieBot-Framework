@@ -21,15 +21,19 @@ import {
 } from "@/utils/discordV2";
 import { daysBetween, manilaDate, truncate } from "@/utils/format";
 import {
+  COMPANION_INITIAL_FOOD_LEVEL,
   DAILY_CHECKIN_URL,
   DAILY_CHECKIN_XP,
   HARIBOT_BADGES_URL,
   HARIBOT_PROFILES_URL,
   HARIBOT_QUESTS_URL,
   HARIBOT_SHOP_URL,
+  getCompanionFeedingCost,
+  getCompanionRarity,
   isBadgeClaimedByUser,
   isQuestExpired,
   isShopItemBoughtByUser,
+  isShopItemCompanion,
   isShopItemOutOfStock,
   type BadgeClaimResult,
   type BadgeViewMode,
@@ -40,6 +44,7 @@ import {
   type HaribotQuest,
   type HaribotShopItem,
   type LeaderboardSort,
+  type ShopCategory,
   type ShopPurchaseResult,
   type ShopViewMode,
 } from "./HaribotService";
@@ -67,6 +72,7 @@ export const HARIBOT_CUSTOM_IDS = {
   shopSelect: "shop_select",
   shopBack: "shop_back",
   shopToggleView: "shop_toggle_view",
+  shopToggleCategory: "shop_toggle_category",
   shopBuy: "shop_buy",
 } as const;
 
@@ -323,7 +329,7 @@ export function buildLeaderboardContainer(
       const guildTag = profile.guilds.length > 0 ? ` | ${profile.guilds.join(", ")}` : "";
       return [
         `${formatPlacement(position)} **[${profile.name}](${profile.url})**${guildTag}`,
-        `-# ** 🔋 ${profile.xp.toLocaleString()} XP** | 🪙 ${profile.gold.toLocaleString()} Gold | 🔮 ${profile.mana.toLocaleString()} Mana`,
+        `-# ** 🔋 ${profile.xp.toLocaleString()} XP** | 💰 ${profile.gold.toLocaleString()} Gold | 🔮 ${profile.mana.toLocaleString()} Mana`,
       ].join("\n");
     })
     .join("\n\n");
@@ -805,7 +811,7 @@ export type ShopPurchaseEligibility =
 
 function formatShopCost(item: Pick<HaribotShopItem, "amountText" | "deductible">): string {
   if (item.deductible !== null) {
-    return `🪙 ${item.deductible.toLocaleString()} Gold`;
+    return `💰 ${item.deductible.toLocaleString()} Gold`;
   }
   return item.amountText;
 }
@@ -826,21 +832,45 @@ export function resolveShopPurchaseEligibility(
   if (!options.hasLinkedAccount) return "unlinked";
   if (options.hasDuplicateProfiles) return "duplicate_profiles";
   if (!options.profile) return "profile_not_found";
-  if (isShopItemBoughtByUser(item, options.notionUserId, options.profile)) return "bought";
+  if (
+    !isShopItemCompanion(item) &&
+    isShopItemBoughtByUser(item, options.notionUserId, options.profile)
+  ) {
+    return "bought";
+  }
   if (isShopItemOutOfStock(item)) return "out_of_stock";
   if (item.deductible === null || item.deductible < 0) return "invalid_cost";
   if (options.profile.gold < item.deductible) return "insufficient_gold";
   return "eligible";
 }
 
-function buildShopToggleRow(mode: ShopViewMode, disabled = false): ActionRowBuilder<ButtonBuilder> {
-  return new ActionRowBuilder<ButtonBuilder>().addComponents(
+function buildShopToggleRow(
+  options: {
+    mode: ShopViewMode;
+    category: ShopCategory;
+    canToggleView?: boolean;
+  },
+  disabled = false,
+): ActionRowBuilder<ButtonBuilder> {
+  const buttons: ButtonBuilder[] = [
     new ButtonBuilder()
-      .setCustomId(HARIBOT_CUSTOM_IDS.shopToggleView)
-      .setLabel(mode === "bought" ? "Show Available" : "Show Bought")
+      .setCustomId(HARIBOT_CUSTOM_IDS.shopToggleCategory)
+      .setLabel(options.category === "companions" ? "Show Merch" : "Show Companions")
       .setStyle(ButtonStyle.Secondary)
       .setDisabled(disabled),
-  );
+  ];
+
+  if (options.canToggleView) {
+    buttons.push(
+      new ButtonBuilder()
+        .setCustomId(HARIBOT_CUSTOM_IDS.shopToggleView)
+        .setLabel(options.mode === "bought" ? "Show Available" : "Show Bought")
+        .setStyle(ButtonStyle.Secondary)
+        .setDisabled(disabled),
+    );
+  }
+
+  return new ActionRowBuilder<ButtonBuilder>().addComponents(...buttons);
 }
 
 export function buildShopCatalogContainer(
@@ -848,6 +878,7 @@ export function buildShopCatalogContainer(
   page: number,
   options: {
     mode: ShopViewMode;
+    category?: ShopCategory;
     linkedDisplayName?: string | null;
     notionUserId?: string | null;
     profile?: HaribotProfile | null;
@@ -856,6 +887,7 @@ export function buildShopCatalogContainer(
   },
   disabled = false,
 ): ContainerBuilder {
+  const category = options.category ?? "merch";
   const totalPages = getTotalPages(items.length, SHOP_PAGE_SIZE);
   const safePage = Math.min(Math.max(0, page), totalPages - 1);
   const slice = items.slice(safePage * SHOP_PAGE_SIZE, (safePage + 1) * SHOP_PAGE_SIZE);
@@ -865,35 +897,42 @@ export function buildShopCatalogContainer(
     metaParts.push(`${options.linkedDisplayName}`);
   }
   if (options.profile) {
-    metaParts.push(`you have 🪙 **${options.profile.gold.toLocaleString()} Gold**`);
+    metaParts.push(`you have 💰 **${options.profile.gold.toLocaleString()} Gold**`);
   } else if (options.hasDuplicateProfiles) {
     metaParts.push("Duplicate profiles found, contact a guildmaster");
   }
   const subtitle = metaParts.length ? `\n*${metaParts.join(", ")}*` : "";
-  const header = `[**Fundyboo Shop**](${HARIBOT_SHOP_URL})${subtitle}`;
+  const title = category === "companions" ? "Fundyboo Companion Shop" : "Fundyboo Shop";
+  const header = `[**${title}**](${HARIBOT_SHOP_URL})${subtitle}`;
 
-  const toggleRow = options.canToggleView ? buildShopToggleRow(options.mode, disabled) : null;
+  const toggleRow = buildShopToggleRow(
+    { mode: options.mode, category, canToggleView: options.canToggleView },
+    disabled,
+  );
 
   if (slice.length === 0) {
     const emptyMessage =
-      options.mode === "available"
-        ? "No items are available to buy right now."
-        : options.mode === "bought"
-          ? "You haven't bought any shop items yet."
-          : "No shop items are available right now.";
+      category === "companions"
+        ? options.mode === "bought"
+          ? "You haven't adopted any companions yet."
+          : "No companions are available right now."
+        : options.mode === "available"
+          ? "No items are available to buy right now."
+          : options.mode === "bought"
+            ? "You haven't bought any shop items yet."
+            : "No shop items are available right now.";
     const emptyContainer = buildInfoContainer(header, emptyMessage);
-    if (toggleRow) {
-      emptyContainer.addActionRowComponents(toggleRow);
-    }
+    emptyContainer.addActionRowComponents(toggleRow);
     return emptyContainer;
   }
 
   const listBody = slice
     .map((item) => {
+      const isCompanion = isShopItemCompanion(item);
       const outOfStock = isShopItemOutOfStock(item);
       let statusEmoji = "";
       if (options.profile && !options.hasDuplicateProfiles) {
-        if (isShopItemBoughtByUser(item, options.notionUserId, options.profile)) {
+        if (!isCompanion && isShopItemBoughtByUser(item, options.notionUserId, options.profile)) {
           statusEmoji = "🛍️ ";
         } else if (outOfStock) {
           statusEmoji = "🚫 ";
@@ -904,18 +943,23 @@ export function buildShopCatalogContainer(
         statusEmoji = "🚫 ";
       }
 
+      const lines = [
+        `${statusEmoji}**[${item.title}](${item.url})**`,
+        `-# ${formatShopCost(item)}`,
+      ];
+      if (isCompanion) {
+        lines.push(`-# 🏷️ ${getCompanionRarity(item)}`);
+      }
       const stockSuffix = outOfStock
         ? "🚫 Out of Stock"
         : item.stock !== null
           ? `📦 ${item.stock.toLocaleString()} left`
           : "";
-      const boughtCount = item.boughtByIds.length;
-      return [
-        `${statusEmoji}**[${item.title}](${item.url})**`,
-        `-# ${formatShopCost(item)}`,
-        `-# ${stockSuffix}`,
-        `-# 👥 ${boughtCount} bought`,
-      ].join("\n");
+      if (stockSuffix) {
+        lines.push(`-# ${stockSuffix}`);
+      }
+      lines.push(`-# 👥 ${item.boughtByIds.length} bought`);
+      return lines.join("\n");
     })
     .join("\n\n");
 
@@ -923,7 +967,7 @@ export function buildShopCatalogContainer(
 
   const selectMenu = new StringSelectMenuBuilder()
     .setCustomId(HARIBOT_CUSTOM_IDS.shopSelect)
-    .setPlaceholder("Inspect an item")
+    .setPlaceholder(category === "companions" ? "Inspect a companion" : "Inspect an item")
     .setDisabled(disabled)
     .addOptions(
       slice.map((item) =>
@@ -941,9 +985,7 @@ export function buildShopCatalogContainer(
     );
   }
 
-  if (toggleRow) {
-    container.addActionRowComponents(toggleRow);
-  }
+  container.addActionRowComponents(toggleRow);
 
   return container;
 }
@@ -955,13 +997,19 @@ export function buildShopDetailContainer(
     eligibility: ShopPurchaseEligibility;
     currentGold?: number | null;
     includeBackButton?: boolean;
+    alreadyOwned?: boolean;
   },
   disabled = false,
 ): ContainerBuilder {
+  const isCompanion = isShopItemCompanion(item);
   const tags = formatShopTags(item);
   const outOfStock = isShopItemOutOfStock(item);
   const metaLines: string[] = [`${formatShopCost(item)}`];
   if (tags) metaLines.push(`🏷️ ${tags}`);
+  if (isCompanion) {
+    const feedingCost = getCompanionFeedingCost(getCompanionRarity(item));
+    metaLines.push(`🍖 ${feedingCost.toLocaleString()} Gold`);
+  }
   metaLines.push(
     outOfStock
       ? "📦 Out of stock"
@@ -971,12 +1019,16 @@ export function buildShopDetailContainer(
   );
   metaLines.push(`👥 ${item.boughtByIds.length} bought`);
 
+  if (isCompanion && options.alreadyOwned) {
+    metaLines.push("🐾 You already own this companion");
+  }
+
   switch (options.eligibility) {
     case "eligible": {
       const currentGold = options.currentGold ?? 0;
       const afterGold = item.deductible !== null ? currentGold - item.deductible : currentGold;
       metaLines.push(
-        `🔓 Ready to buy (Your Gold: ${currentGold.toLocaleString()} → ${afterGold.toLocaleString()})`,
+        `🔓 Ready to ${isCompanion ? "adopt" : "buy"} (Your Gold: ${currentGold.toLocaleString()} → ${afterGold.toLocaleString()})`,
       );
       break;
     }
@@ -984,7 +1036,7 @@ export function buildShopDetailContainer(
       metaLines.push("🛍️ You have already bought this item.");
       break;
     case "out_of_stock":
-      metaLines.push("🚫 This item is currently out of stock.");
+      metaLines.push(`🚫 This ${isCompanion ? "companion" : "item"} is currently out of stock.`);
       break;
     case "insufficient_gold": {
       const currentGold = options.currentGold ?? 0;
@@ -1009,7 +1061,9 @@ export function buildShopDetailContainer(
       );
       break;
     case "invalid_cost":
-      metaLines.push("⚠️ This item has an invalid Gold cost in Notion.");
+      metaLines.push(
+        `⚠️ This ${isCompanion ? "companion" : "item"} has an invalid Gold cost in Notion.`,
+      );
       break;
   }
 
@@ -1028,7 +1082,7 @@ export function buildShopDetailContainer(
     buttons.push(
       new ButtonBuilder()
         .setCustomId(HARIBOT_CUSTOM_IDS.shopBuy)
-        .setLabel("Buy Item")
+        .setLabel(isCompanion ? "Buy Companion" : "Buy Item")
         .setStyle(ButtonStyle.Success)
         .setDisabled(disabled),
     );
@@ -1114,8 +1168,8 @@ export function buildShopPurchaseResultContainer(
         "## Insufficient Gold",
         [
           `**${result.profileName}** does not have enough Gold to buy **[${result.item.title}](${result.item.url})**.`,
-          `🪙 **Required:** \`${result.requiredGold.toLocaleString()}\` Gold`,
-          `🪙 **Current:** \`${result.currentGold.toLocaleString()}\` Gold (need \`${shortfall.toLocaleString()}\` more)`,
+          `💰 **Required:** \`${result.requiredGold.toLocaleString()}\` Gold`,
+          `💰 **Current:** \`${result.currentGold.toLocaleString()}\` Gold (need \`${shortfall.toLocaleString()}\` more)`,
         ].join("\n"),
       );
     }
@@ -1124,41 +1178,40 @@ export function buildShopPurchaseResultContainer(
         "## Item Unavailable",
         `**[${result.item.title}](${result.item.url})** has an invalid Gold cost configured in Notion. Please contact a guildmaster.`,
       );
-    case "companion_unsupported":
-      return buildInfoContainer(
-        "## Companion Purchases Coming Soon",
-        `**[${result.item.title}](${result.item.url})** is a companion and can't be purchased from Discord yet. Please purchase it in Notion for now.`,
-        REMINDER_COLOR,
-      );
     case "ok": {
       const buyer = options?.discordUserId
         ? `<@${options.discordUserId}> (**${result.profileName}**)`
         : `**${result.profileName}**`;
+      const heading = result.isCompanion ? "## 🐾 Companion Adopted!" : "## 🛍️ Item Purchased!";
+      const lines = result.isCompanion
+        ? [
+            `${buyer} adopted **[${result.companionName ?? result.item.title}](${result.companionPageUrl ?? result.item.url})** (${result.companionRarity ?? "Common"})!`,
+            `🧾 ${result.deductedGold.toLocaleString()} Gold spent`,
+            `💰 You now have ${result.previousGold.toLocaleString()} → ${result.remainingGold.toLocaleString()} Gold`,
+            `🍖 Starts at 100 Health (Food Level ${COMPANION_INITIAL_FOOD_LEVEL} • Feeding: 💰 ${(result.companionFeedingCost ?? 5).toLocaleString()} Gold)`,
+          ]
+        : [
+            `${buyer} bought **[${result.item.title}](${result.item.url})**!`,
+            `🧾 ${result.deductedGold.toLocaleString()} Gold spent`,
+            `💰 You now have ${result.previousGold.toLocaleString()} → ${result.remainingGold.toLocaleString()} Gold`,
+          ];
       const container = new ContainerBuilder()
         .setAccentColor(SUCCESS_COLOR)
-        .addTextDisplayComponents(new TextDisplayBuilder().setContent("## 🛍️ Item Purchased!"));
+        .addTextDisplayComponents(new TextDisplayBuilder().setContent(heading));
 
       if (isValidHttpUrl(options?.artworkUrl)) {
         container.addMediaGalleryComponents(
           new MediaGalleryBuilder().addItems(
             new MediaGalleryItemBuilder()
               .setURL(options.artworkUrl)
-              .setDescription(truncate(result.item.title, 100)),
+              .setDescription(truncate(result.companionName ?? result.item.title, 100)),
           ),
         );
       }
 
       container
         .addSeparatorComponents(new SeparatorBuilder().setDivider(true))
-        .addTextDisplayComponents(
-          new TextDisplayBuilder().setContent(
-            [
-              `${buyer} bought **[${result.item.title}](${result.item.url})**!`,
-              `🧾 ${result.deductedGold.toLocaleString()} Gold spent`,
-              `🪙 You now have ${result.previousGold.toLocaleString()} → ${result.remainingGold.toLocaleString()} Gold`,
-            ].join("\n"),
-          ),
-        );
+        .addTextDisplayComponents(new TextDisplayBuilder().setContent(lines.join("\n")));
 
       return container;
     }

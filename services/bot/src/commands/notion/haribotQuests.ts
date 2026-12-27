@@ -28,8 +28,10 @@ import {
   findQuest,
   getUniqueGuilds,
   hasUserCheckedIn,
+  isShopItemBoughtByUser,
   parseBadgeViewMode,
   parseLeaderboardSort,
+  parseShopCategory,
   parseShopViewMode,
   performBadgeClaim,
   performShopPurchase,
@@ -573,9 +575,11 @@ async function handleShopSubcommand(
     : null;
 
   let mode = parseShopViewMode(interaction.options.getString("view"), canToggleView);
+  let category = parseShopCategory(interaction.options.getString("category"));
   const getFilteredItems = () =>
     filterShopItems(allItems, {
       mode,
+      category,
       notionUserId: linkedAccount?.notion_user_id ?? null,
       profile: linkedProfile,
     });
@@ -606,6 +610,11 @@ async function handleShopSubcommand(
           eligibility,
           currentGold: linkedProfile?.gold ?? null,
           includeBackButton: true,
+          alreadyOwned: isShopItemBoughtByUser(
+            selectedItem,
+            linkedAccount?.notion_user_id ?? null,
+            linkedProfile,
+          ),
         },
         disabled,
       );
@@ -616,6 +625,7 @@ async function handleShopSubcommand(
       currentPage,
       {
         mode,
+        category,
         linkedDisplayName,
         notionUserId: linkedAccount?.notion_user_id ?? null,
         profile: linkedProfile,
@@ -652,6 +662,15 @@ async function handleShopSubcommand(
         return true;
       }
 
+      if (i.customId === HARIBOT_CUSTOM_IDS.shopToggleCategory) {
+        category = category === "companions" ? "merch" : "companions";
+        filtered = getFilteredItems();
+        currentPage = 0;
+        selectedItem = null;
+        selectedArtworkUrl = null;
+        return true;
+      }
+
       if (i.customId === HARIBOT_CUSTOM_IDS.shopToggleView && canToggleView) {
         mode = mode === "bought" ? "available" : "bought";
         filtered = getFilteredItems();
@@ -683,9 +702,17 @@ async function handleShopSubcommand(
               linkedProfile = {
                 ...linkedProfile,
                 gold: result.remainingGold,
-                boughtItemIds: Array.from(
-                  new Set([...linkedProfile.boughtItemIds, result.item.id]),
-                ),
+                ...(result.isCompanion
+                  ? {
+                      companionIds: Array.from(
+                        new Set([...linkedProfile.companionIds, result.item.id]),
+                      ),
+                    }
+                  : {
+                      boughtItemIds: Array.from(
+                        new Set([...linkedProfile.boughtItemIds, result.item.id]),
+                      ),
+                    }),
               };
             }
             selectedItem = result.item;
@@ -908,7 +935,18 @@ const command: ChatCommand = {
     .addSubcommand((sub) =>
       sub
         .setName("shop")
-        .setDescription("Browse the Fundyboo Shop and buy merchandise with Gold")
+        .setDescription("Browse the Fundyboo Shop and buy merchandise or companions with Gold")
+        .addStringOption((opt) =>
+          opt
+            .setName("category")
+            .setDescription("Browse merchandise or companions")
+            .setRequired(false)
+            .addChoices(
+              { name: "Merchandise", value: "merch" },
+              { name: "Companions", value: "companions" },
+              { name: "All", value: "all" },
+            ),
+        )
         .addStringOption((opt) =>
           opt
             .setName("view")

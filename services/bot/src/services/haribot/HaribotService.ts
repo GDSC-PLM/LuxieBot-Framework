@@ -24,16 +24,26 @@ export const HARIBOT_PROFILES_URL = "https://app.notion.com/p/27bc5d8d20d0802399
 export const DAILY_CHECKIN_URL = "https://app.notion.com/p/390c5d8d20d08010941bee8d607a8908";
 export const HARIBOT_BADGES_URL = "https://www.notion.so/27bc5d8d20d0809dafaff2c30a923272";
 export const HARIBOT_SHOP_URL = "https://www.notion.so/27bc5d8d20d0800ba21cf69731b29a88";
+export const HARIBOT_COMPANIONS_URL = "https://www.notion.so/27dc5d8d20d0805f80b8efd4d51f4ba6";
 export const DAILY_CHECKIN_XP = 10;
+export const COMPANION_INITIAL_FOOD_LEVEL = 10;
 
 const HARIBOT_QUESTS_DATA_SOURCE_ID = "27bc5d8d-20d0-808a-8c85-000b7c543c81";
 const HARIBOT_PROFILES_DATA_SOURCE_ID = "27bc5d8d-20d0-8005-bf88-000b02430521";
 const DAILY_CHECKIN_DATA_SOURCE_ID = "390c5d8d-20d0-80d6-b389-000bfdab88e1";
 const HARIBOT_BADGES_DATA_SOURCE_ID = "27bc5d8d-20d0-808b-a1a9-000b9a6459dd";
 const HARIBOT_SHOP_DATA_SOURCE_ID = "27bc5d8d-20d0-8008-a5ba-000b2eceede2";
+const HARIBOT_COMPANIONS_DATA_SOURCE_ID = "27dc5d8d-20d0-8021-8761-000baa3bbded";
 const PROFILE_DAILY_CHECKIN_FALLBACK = "Daily Check in\u00a0";
 const PROFILE_BADGES_PROPERTY = "Rewards / Badges";
 const PROFILE_BOUGHT_ITEMS_PROPERTY = "Bought Items";
+const PROFILE_COMPANIONS_PROPERTY = "Companions";
+const COMPANION_FEEDING_COST_BY_RARITY: Record<string, number> = {
+  common: 5,
+  uncommon: 10,
+  rare: 15,
+  epic: 20,
+};
 
 const CACHE_TTL_MS = 30_000;
 const ARTWORK_CACHE_TTL_MS = 5 * 60_000;
@@ -67,6 +77,7 @@ export interface HaribotProfile {
   dailyCheckinIds: string[];
   badgeIds: string[];
   boughtItemIds: string[];
+  companionIds: string[];
   url: string;
 }
 
@@ -120,6 +131,7 @@ export interface HaribotShopItem {
 }
 
 export type ShopViewMode = "available" | "bought" | "all";
+export type ShopCategory = "merch" | "companions" | "all";
 
 export type ShopPurchaseResult =
   | {
@@ -129,6 +141,12 @@ export type ShopPurchaseResult =
       previousGold: number;
       deductedGold: number;
       remainingGold: number;
+      isCompanion: boolean;
+      companionPageId?: string;
+      companionPageUrl?: string;
+      companionName?: string;
+      companionRarity?: string;
+      companionFeedingCost?: number;
     }
   | { status: "already_bought"; item: HaribotShopItem; profileName: string }
   | { status: "out_of_stock"; item: HaribotShopItem; profileName: string }
@@ -139,7 +157,6 @@ export type ShopPurchaseResult =
       currentGold: number;
       requiredGold: number;
     }
-  | { status: "companion_unsupported"; item: HaribotShopItem }
   | { status: "profile_not_found" }
   | { status: "duplicate_profiles"; count: number }
   | { status: "invalid_cost"; item: HaribotShopItem };
@@ -319,6 +336,7 @@ function parseProfilePage(page: PageObjectResponse): HaribotProfile {
     dailyCheckinIds: extractRelationIds(findProperty(props, ["Daily Check in"])),
     badgeIds: extractRelationIds(findProperty(props, ["Rewards / Badges"])),
     boughtItemIds: extractRelationIds(findProperty(props, ["Bought Items"])),
+    companionIds: extractRelationIds(findProperty(props, ["Companions"])),
     url: page.url,
   };
 }
@@ -566,6 +584,29 @@ export function parseShopViewMode(value: string | null, hasLinkedAccount: boolea
   return "available";
 }
 
+export function parseShopCategory(value: string | null): ShopCategory {
+  if (value === "merch" || value === "companions" || value === "all") return value;
+  return "merch";
+}
+
+export function getCompanionRarity(item: Pick<HaribotShopItem, "itemTypes">): string {
+  const match = item.itemTypes.find((type) => {
+    const normalized = type.trim().toLowerCase();
+    return normalized !== "companion" && normalized !== "out of stock";
+  });
+  return match?.trim() || "Common";
+}
+
+export function getCompanionFeedingCost(rarity: string): number {
+  return COMPANION_FEEDING_COST_BY_RARITY[rarity.trim().toLowerCase()] ?? 5;
+}
+
+export function deriveCompanionName(itemTitle: string): string {
+  const cleaned = stripLeadingEmojis(itemTitle);
+  const withoutSuffix = cleaned.replace(/\s+companion$/i, "").trim();
+  return withoutSuffix || cleaned || "Companion";
+}
+
 export function isShopItemBoughtByUser(
   item: HaribotShopItem,
   notionUserId?: string | null,
@@ -574,6 +615,7 @@ export function isShopItemBoughtByUser(
   if (notionUserId && item.boughtByIds.includes(notionUserId)) return true;
   if (!profile) return false;
   if (profile.boughtItemIds.includes(item.id)) return true;
+  if (profile.companionIds.includes(item.id)) return true;
   return item.boughtByIds.some((id) => profile.notionUserIds.includes(id));
 }
 
@@ -581,15 +623,21 @@ export function filterShopItems(
   items: HaribotShopItem[],
   options: {
     mode: ShopViewMode;
+    category?: ShopCategory;
     notionUserId?: string | null;
     profile?: HaribotProfile | null;
   },
 ): HaribotShopItem[] {
-  const merchItems = items.filter((item) => !isShopItemCompanion(item));
-  if (options.mode === "all") return merchItems;
-  return merchItems.filter((item) => {
+  const category = options.category ?? "merch";
+  const scoped = items.filter((item) => {
+    if (category === "all") return true;
+    return category === "companions" ? isShopItemCompanion(item) : !isShopItemCompanion(item);
+  });
+  if (options.mode === "all") return scoped;
+  return scoped.filter((item) => {
     const bought = isShopItemBoughtByUser(item, options.notionUserId, options.profile);
     if (options.mode === "bought") return bought;
+    if (isShopItemCompanion(item)) return !isShopItemOutOfStock(item);
     return !bought && !isShopItemOutOfStock(item);
   });
 }
@@ -1056,23 +1104,21 @@ export function performShopPurchase(
     const freshProfilePage = freshProfiles[0]!;
     const profileProps = freshProfilePage.properties;
     const item = parseShopItemPage(freshItemPage);
-
-    if (isShopItemCompanion(item)) {
-      return { status: "companion_unsupported", item };
-    }
+    const isCompanion = isShopItemCompanion(item);
 
     const profileName = extractText(findProperty(profileProps, ["Name"])) || fallbackName;
-    const boughtItemsPropKey =
-      findPropertyKey(profileProps, ["Bought Items"]) ?? PROFILE_BOUGHT_ITEMS_PROPERTY;
+    const relationPropKey = isCompanion
+      ? (findPropertyKey(profileProps, ["Companions"]) ?? PROFILE_COMPANIONS_PROPERTY)
+      : (findPropertyKey(profileProps, ["Bought Items"]) ?? PROFILE_BOUGHT_ITEMS_PROPERTY);
 
-    const existingProfileBoughtItemIds = extractRelationIds(profileProps[boughtItemsPropKey]);
+    const existingProfileRelationIds = extractRelationIds(profileProps[relationPropKey]);
     const existingBoughtByIds = extractPeopleIds(
       findProperty(freshItemPage.properties, ["Bought by:"]),
     );
 
     if (
-      existingBoughtByIds.includes(notionUserId) ||
-      existingProfileBoughtItemIds.includes(itemId)
+      !isCompanion &&
+      (existingBoughtByIds.includes(notionUserId) || existingProfileRelationIds.includes(itemId))
     ) {
       return { status: "already_bought", item, profileName };
     }
@@ -1084,23 +1130,22 @@ export function performShopPurchase(
     if (item.deductible === null || item.deductible < 0) {
       return { status: "invalid_cost", item };
     }
+    const deductible = item.deductible;
 
     const previousGold = extractNumber(findProperty(profileProps, ["Current Gold", "Gold"])) ?? 0;
     const previousDeductedGold = extractNumber(findProperty(profileProps, ["Deducted Gold"])) ?? 0;
 
-    if (previousGold < item.deductible) {
+    if (previousGold < deductible) {
       return {
         status: "insufficient_gold",
         item,
         profileName,
         currentGold: previousGold,
-        requiredGold: item.deductible,
+        requiredGold: deductible,
       };
     }
 
-    const mergedProfileBoughtItemIds = Array.from(
-      new Set([...existingProfileBoughtItemIds, itemId]),
-    );
+    const mergedProfileRelationIds = Array.from(new Set([...existingProfileRelationIds, itemId]));
     const mergedBoughtByIds = Array.from(new Set([...existingBoughtByIds, notionUserId]));
     const nextStock = item.stock !== null ? Math.max(0, item.stock - 1) : null;
     const shouldMarkOutOfStock =
@@ -1109,20 +1154,86 @@ export function performShopPurchase(
       ? [...item.itemTypes, "Out of Stock"]
       : item.itemTypes;
 
+    const companionName = isCompanion ? deriveCompanionName(item.title) : undefined;
+    const companionRarity = isCompanion ? getCompanionRarity(item) : undefined;
+    const companionFeedingCost = isCompanion
+      ? getCompanionFeedingCost(companionRarity!)
+      : undefined;
+
     // Mirror performBadgeClaim: write Deducted Gold and let Notion's automation update Current Gold.
     const profileUpdate: NonNullable<UpdatePageParameters["properties"]> = {
-      [boughtItemsPropKey]: {
-        relation: mergedProfileBoughtItemIds.map((id) => ({ id })),
+      [relationPropKey]: {
+        relation: mergedProfileRelationIds.map((id) => ({ id })),
       },
     };
-    if (item.deductible > 0) {
-      profileUpdate["Deducted Gold"] = { number: item.deductible };
+    if (deductible > 0) {
+      profileUpdate["Deducted Gold"] = { number: deductible };
     }
 
     await notion.pages.update({
       page_id: freshProfilePage.id,
       properties: profileUpdate,
     });
+
+    const rollbackProfile = async () => {
+      try {
+        const rollbackUpdate: NonNullable<UpdatePageParameters["properties"]> = {
+          [relationPropKey]: {
+            relation: existingProfileRelationIds.map((id) => ({ id })),
+          },
+        };
+        if (deductible > 0) {
+          rollbackUpdate["Deducted Gold"] = { number: previousDeductedGold };
+        }
+        await notion.pages.update({
+          page_id: freshProfilePage.id,
+          properties: rollbackUpdate,
+        });
+      } catch (rollbackError) {
+        console.error("Failed to roll back Haribot profile shop purchase update:", rollbackError);
+      }
+    };
+
+    let companionPageId: string | undefined;
+    let companionPageUrl: string | undefined;
+    if (isCompanion) {
+      try {
+        const createdPage = await notion.pages.create({
+          parent: { data_source_id: HARIBOT_COMPANIONS_DATA_SOURCE_ID },
+          icon: { type: "emoji", emoji: "🐾" },
+          properties: {
+            Name: {
+              title: [{ text: { content: `🐾 ${companionName}` } }],
+            },
+            Rarity: {
+              rich_text: [{ text: { content: companionRarity! } }],
+            },
+            "Food Level": {
+              number: COMPANION_INITIAL_FOOD_LEVEL,
+            },
+            "Feeding Cost": {
+              rich_text: [{ text: { content: `🪙 ${companionFeedingCost} Gold` } }],
+            },
+            "Deductible Gold": {
+              number: companionFeedingCost!,
+            },
+            "Owned by": {
+              people: [{ id: notionUserId }],
+            },
+            Shop: {
+              relation: [{ id: itemId }],
+            },
+          },
+        });
+        companionPageId = createdPage.id;
+        if (isFullPage(createdPage)) {
+          companionPageUrl = createdPage.url;
+        }
+      } catch (error) {
+        await rollbackProfile();
+        throw error;
+      }
+    }
 
     try {
       const shopUpdate: NonNullable<UpdatePageParameters["properties"]> = {
@@ -1144,22 +1255,16 @@ export function performShopPurchase(
         properties: shopUpdate,
       });
     } catch (error) {
-      // Best-effort rollback of the profile update if recording the purchase on the item fails.
-      try {
-        const rollbackUpdate: NonNullable<UpdatePageParameters["properties"]> = {
-          [boughtItemsPropKey]: {
-            relation: existingProfileBoughtItemIds.map((id) => ({ id })),
-          },
-        };
-        if (item.deductible > 0) {
-          rollbackUpdate["Deducted Gold"] = { number: previousDeductedGold };
+      await rollbackProfile();
+      if (companionPageId) {
+        try {
+          await notion.pages.update({
+            page_id: companionPageId,
+            archived: true,
+          });
+        } catch (archiveError) {
+          console.error("Failed to archive rolled-back companion row:", archiveError);
         }
-        await notion.pages.update({
-          page_id: freshProfilePage.id,
-          properties: rollbackUpdate,
-        });
-      } catch (rollbackError) {
-        console.error("Failed to roll back Haribot profile shop purchase update:", rollbackError);
       }
       throw error;
     }
@@ -1179,6 +1284,12 @@ export function performShopPurchase(
       previousGold,
       deductedGold: item.deductible,
       remainingGold: previousGold - item.deductible,
+      isCompanion,
+      ...(companionPageId ? { companionPageId } : {}),
+      ...(companionPageUrl ? { companionPageUrl } : {}),
+      ...(companionName ? { companionName } : {}),
+      ...(companionRarity ? { companionRarity } : {}),
+      ...(companionFeedingCost !== undefined ? { companionFeedingCost } : {}),
     };
   });
 }
