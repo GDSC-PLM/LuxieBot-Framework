@@ -219,61 +219,78 @@ function extractTitle(properties: QuestProperties): string {
 function parseQuestPage(page: PageObjectResponse): HaribotQuest {
   const props = page.properties;
 
-  const title = extractTitle(props).slice(0, 100);
+  const descriptionProp = props["Description"];
+  const difficultyProp = props["Difficulty "]; // Trailing space is intentional.
+  const guildProp = props["Quest Type"];
+  const xpProp = props["XP Amount"];
+  const goldProp = props["Gold Amount"];
+  const expirationProp = props["Expiration"];
+  const claimedProp = props["Claimed by:"];
+
   const description =
-    extractText(findProperty(props, ["Description", "Details", "Summary", "Instructions"])) ||
-    "No description provided. Open the quest in Notion for full details.";
+    descriptionProp?.type === "rich_text"
+      ? descriptionProp.rich_text.map((text) => text.plain_text).join("")
+      : "";
+
   const difficulty =
-    extractText(findProperty(props, ["Difficulty", "Level", "Tier"])) || "Unspecified";
+    difficultyProp?.type === "select"
+      ? (difficultyProp.select?.name ?? "Unspecified")
+      : "Unspecified";
+
   const guild =
-    extractText(
-      findProperty(props, ["Guild", "Guild Type", "Quest Type", "Department", "Track"]),
-    ) || "General";
+    guildProp?.type === "multi_select"
+      ? guildProp.multi_select.map((option) => option.name).join(", ") || "General"
+      : "General";
 
-  const xp = extractNumber(findProperty(props, ["XP Amount", "XP", "XP Reward", "Experience"]));
-  const gold = extractNumber(findProperty(props, ["Gold Amount", "Gold", "Gold Reward", "Coins"]));
+  const xp = xpProp?.type === "number" ? xpProp.number : null;
+  const gold = goldProp?.type === "number" ? goldProp.number : null;
+
   const rewardText =
-    extractText(findProperty(props, ["Reward", "Rewards", "Prize"])) ||
-    [
-      extractText(findProperty(props, ["XP Reward"])),
-      extractText(findProperty(props, ["Gold Reward"])),
-      extractText(findProperty(props, ["Mana Reward"])),
-    ]
+    ["XP Reward", "Gold Reward", "Mana Reward"]
+      .map((name) => {
+        const prop = props[name];
+        return prop?.type === "rich_text"
+          ? prop.rich_text.map((text) => text.plain_text).join("")
+          : "";
+      })
       .filter(Boolean)
-      .join(" + ") ||
-    null;
+      .join(" + ") || null;
 
-  const dateProp = findProperty(props, [
-    "Expiration",
-    "Expiration Date",
-    "Expires",
-    "Expiry",
-    "Deadline",
-    "Due Date",
-    "Dates",
-    "Date",
-  ]);
-  const rawDate =
-    dateProp?.type === "date" ? (dateProp.date?.end ?? dateProp.date?.start ?? null) : null;
-  const expiresAt = rawDate ? (rawDate.length === 10 ? rawDate : manilaDate(rawDate)) : null;
-  const expiresAtTimestamp = rawDate && rawDate.includes("T") ? new Date(rawDate).getTime() : null;
+  if (!expirationProp || expirationProp.type !== "date") {
+    throw new Error(`Quest ${page.id} has no valid Expiration property`);
+  }
 
-  const claimedByIds = extractPeopleIds(
-    findProperty(props, ["Claimed by:", "Claimed by", "Claimed"]),
-  );
+  const rawDate = expirationProp.date?.end ?? expirationProp.date?.start ?? null;
+  let expiresAt: string | null = null;
+  let expiresAtTimestamp: number | null = null;
+
+  if (rawDate) {
+    if (/^\d{4}-\d{2}-\d{2}$/.test(rawDate)) {
+      expiresAt = rawDate;
+    } else {
+      const parsed = new Date(rawDate);
+      if (Number.isNaN(parsed.getTime())) {
+        throw new Error(`Quest ${page.id} has an invalid expiration: ${rawDate}`);
+      }
+
+      expiresAt = manilaDate(parsed);
+      expiresAtTimestamp = parsed.getTime();
+    }
+  }
 
   return {
     id: page.id,
-    title,
-    description,
+    title: extractTitle(props).slice(0, 100),
+    description:
+      description || "No description provided. Open the quest in Notion for full details.",
     difficulty,
+    guild,
     xp,
     gold,
     rewardText,
-    guild,
     expiresAt,
     expiresAtTimestamp,
-    claimedByIds,
+    claimedByIds: extractPeopleIds(claimedProp),
     url: page.url,
   };
 }
